@@ -34,6 +34,7 @@ from drake_warp.constraints.holonomic import (
 )
 from drake_warp.constraints.pairs import BodyPairBuildContext, BodyPairSlots
 from drake_warp.dynamics.stage import Dynamics, DynamicsResult
+from drake_warp.hydroelastic.attributes import register_hydroelastic_attributes
 from drake_warp.intake.field_readers import resolve_joint_targets
 from drake_warp.intake.support import (
     check_supported_body_properties,
@@ -219,9 +220,11 @@ class SolverDrake(SolverBase, CouplingInterface):
         """Declare the `drake:` custom attributes on a model builder.
 
         These include per-shape contact materials (`drake:contact_dissipation`
-        and `drake:friction_dynamic`) and fixed tendons
-        (`drake:fixed_tendon_*`). Call this before adding shapes or tendons.
-        Per-shape materials are read only when the solver is constructed with
+        and `drake:friction_dynamic`), fixed tendons (`drake:fixed_tendon_*`),
+        and hydroelastic shapes (`drake:hydroelastic_*`, read by
+        `drake_warp.hydroelastic.HydroelasticPipeline`). Call this before
+        adding shapes or tendons. Per-shape point-contact materials are read
+        only when the solver is constructed with
         `DrakeParams(use_shape_materials=True)`.
 
         Args:
@@ -229,6 +232,7 @@ class SolverDrake(SolverBase, CouplingInterface):
         """
         register_contact_attributes(builder)
         register_tendon_attributes(builder)
+        register_hydroelastic_attributes(builder)
 
     class ObservableKind(SolverBase.ObservableKind):
         """Newton's observable kinds plus `JOINT_EXTERNAL_F`."""

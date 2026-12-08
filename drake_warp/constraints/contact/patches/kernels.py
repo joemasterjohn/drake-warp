@@ -484,6 +484,7 @@ def make_drake_scatter_pairs_kernel():
         rigid_contact_margin0: wp.array[cscalar],
         rigid_contact_margin1: wp.array[cscalar],
         rigid_contact_stiffness: wp.array[wp.float32],
+        rigid_contact_dissipation: wp.array[wp.float32],
         body_q: wp.array[wp.transform],
         body_com: wp.array[wp.vec3],
         patch_pair_start: wp.array2d[int],
@@ -520,9 +521,11 @@ def make_drake_scatter_pairs_kernel():
             φ      = (x₁ - x₀)·n̂₀₁                         [m]
             C      = ½(x₀ + x₁), or w₀x₀ + (1 - w₀)x₁ with per-shape
                      materials (`point_material_pair`)
-            k_s    = Newton's per-contact stiffness if positive
-                     (hydroelastic), else the per-shape or global value
-            d      = the per-shape value if per-shape stiffness is used,
+            k_s    = the per-contact stiffness if positive (hydroelastic),
+                     else the per-shape or global value
+            d      = the per-contact `rigid_contact_dissipation` if that
+                     array holds a nonnegative value (hydroelastic), else
+                     the per-shape value if per-shape stiffness is used,
                      else `DrakeParams.contact_dissipation`
             f_e0   = -k_s φ                                [N]
             n̂      = ±n̂₀₁, oriented from A into B
@@ -591,14 +594,21 @@ def make_drake_scatter_pairs_kernel():
         # Signed distance between the effective surfaces, negative in
         # penetration: Newton's `contact_surface_separation`.
         phi0 = wp.dot(x1 - x0, n)
-        # Hydroelastic: Newton writes k = area*p/depth per face (and
+        # Hydroelastic: a face contact carries k = A_e g (DrakeWarp's
+        # `hydroelastic` pipeline) or Newton's k = area*p/depth per face (and
         # |agg_force|/total_depth per reduced contact), so k*depth is the face
         # force area*p. Under the linear pressure law that force is linear in
         # depth for a face of fixed area, so k is also the tangent stiffness the
         # compliant model needs; scaling it would misstate the standing force.
-        # Other contacts use the global or opt-in point-contact material.
+        # A nonnegative per-contact dissipation (Drake's modulus-weighted
+        # mixing) overrides the global one. Other contacts use the global or
+        # opt-in point-contact material.
         k_comb = wp.float32(rigid_contact_stiffness[tid])
         d = contact_dissipation
+        if k_comb > wp.float32(0.0):
+            d_face = wp.float32(rigid_contact_dissipation[tid])
+            if d_face >= wp.float32(0.0):
+                d = d_face
         if k_comb <= wp.float32(0.0):
             k_comb = contact_stiffness
             if shape_material_ke.shape[0] > 0 and sh0 >= 0 and sh1 >= 0:

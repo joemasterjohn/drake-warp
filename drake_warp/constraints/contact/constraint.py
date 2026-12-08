@@ -272,6 +272,10 @@ class ContactConstraint(BodyPairConstraint):
         self._empty_rigid_contact_stiffness = wp.zeros(
             (self.max_contacts,), dtype=wp.float32, device=self.device
         )
+        # -1 selects the global dissipation for a hydroelastic contact.
+        self._empty_rigid_contact_dissipation = wp.full(
+            (self.max_contacts,), -1.0, dtype=wp.float32, device=self.device
+        )
         self._scatter_pairs = make_drake_scatter_pairs_kernel()
 
         # The struct every contact kernel takes. Built once: every member is a
@@ -321,9 +325,9 @@ class ContactConstraint(BodyPairConstraint):
                 `newton.Contacts` or None, is read.
         """
         contacts = ctx.contacts
-        # Newton's hydroelastic pipeline writes per-face contacts into the
-        # rigid_contact_* buffers with a per-contact rigid_contact_stiffness,
-        # consumed in the scatter kernel.
+        # Hydroelastic pipelines (DrakeWarp's and Newton's) write per-face
+        # contacts into the rigid_contact_* buffers with a per-contact
+        # rigid_contact_stiffness, consumed in the scatter kernel.
 
         # Empty arrays stand in for unallocated contact fields.
         def carr(name: str, empty: wp.array) -> wp.array:
@@ -353,6 +357,11 @@ class ContactConstraint(BodyPairConstraint):
         stiffness = carr(
             "rigid_contact_stiffness", self._empty_rigid_contact_stiffness
         )
+        # A DrakeWarp extension of `newton.Contacts`: Hunt–Crossley
+        # dissipation per hydroelastic contact [s/m], -1 where unset.
+        dissipation = carr(
+            "rigid_contact_dissipation", self._empty_rigid_contact_dissipation
+        )
 
         # Newton may report more contacts than fit in its global buffers.
         # Bound every read by the solver budget and all input array lengths.
@@ -369,6 +378,7 @@ class ContactConstraint(BodyPairConstraint):
                     margin0,
                     margin1,
                     stiffness,
+                    dissipation,
                 )
             ),
         )
@@ -549,6 +559,7 @@ class ContactConstraint(BodyPairConstraint):
                 margin0,
                 margin1,
                 stiffness,
+                dissipation,
                 body_q,
                 self.model.body_com,
                 self.patch_pair_start,

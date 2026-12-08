@@ -128,7 +128,8 @@ Each step solves a strictly convex problem for the next-step generalized velocit
 
 - **Contact.** Compliant Hunt–Crossley normal force with regularized Coulomb
   friction and distinct static and dynamic coefficients blended by a 
-  Stribeck-like curve.
+  Stribeck-like curve. Contacts come from Newton's collision pipeline or
+  from DrakeWarp's hydroelastic pipeline (below).
 - **Joints.** Effort-limited PD drives, implicit viscous damping, dry
   friction, passive springs, and one-sided position and velocity limits.
 - **Couplings.** Mimic couplers between joint coordinates and fixed tendons
@@ -139,6 +140,54 @@ Each step solves a strictly convex problem for the next-step generalized velocit
 
 The implementation departs from Drake's ICF in a few deliberate ways, listed
 in [AGENTS.md](AGENTS.md#deliberate-differences-from-drake-icf).
+
+### Hydroelastic contact
+
+`HydroelasticPipeline` implements Drake's volumetric hydroelastic contact
+model for boxes, spheres, and capsules, with `PLANE` shapes as rigid
+half-spaces. Each compliant shape is tessellated with Drake's own
+generators and carries a linear pressure field that is zero on the surface
+and reaches the hydroelastic modulus on the medial axis. Where two shapes
+overlap, the contact surface is the set of points where the two pressure
+fields agree, one polygon per intersecting tetrahedron pair; against a
+half-space it is the slice of the mesh by the boundary plane. Each polygon
+becomes one contact of the frictional contact constraint, with the
+stiffness, signed distance, and dissipation Drake's discrete contact
+manager would assign it.
+
+Shapes opt in with the `drake:hydroelastic_modulus` attribute [Pa]; spheres
+and capsules take a `drake:hydroelastic_resolution_hint` [m], and every
+shape may carry a `drake:hydroelastic_margin` [m]. The pipeline writes a
+standard `newton.Contacts` buffer, so it slots into the usual loop:
+
+```python
+from drake_warp import DrakeParams, HydroelasticPipeline, SolverDrake
+
+SolverDrake.register_custom_attributes(builder)
+builder.add_shape_sphere(
+    body, radius=0.05,
+    custom_attributes={
+        "drake:hydroelastic_modulus": 1.0e6,
+        "drake:hydroelastic_resolution_hint": 0.01,
+    },
+)
+model = builder.finalize()
+
+hydro = HydroelasticPipeline(model)
+contacts = hydro.contacts()
+solver = SolverDrake(
+    model, config=DrakeParams(max_rigid_contacts=hydro.max_contacts_per_world)
+)
+hydro.collide(state_in, contacts)
+solver.step(state_in, state_out, control, contacts, dt)
+```
+
+The surfaces are computed on the device and the whole `collide` can be
+captured in a CUDA graph. `HydroelasticConfig(output_contact_surface=True)`
+records every polygon for display; see `examples/hydroelastic_primitives.py`,
+`examples/panda_pick_place_hydroelastic.py`, and
+`examples/benchmark_hydroelastic.py` for a timing comparison against
+Newton's SDF hydroelastic contacts.
 
 ## Model attributes
 
@@ -157,6 +206,15 @@ Solver-wide defaults and tolerances live in
 | --- | --- | --- |
 | `drake:contact_dissipation` | -1 (use `DrakeParams`) | Hunt–Crossley dissipation [s/m] |
 | `drake:friction_dynamic` | -1 (use `DrakeParams`) | Dynamic friction coefficient [-] |
+
+**Per shape**, read by `HydroelasticPipeline`:
+
+| Attribute | Default | Meaning |
+| --- | --- | --- |
+| `drake:hydroelastic_modulus` | -1 (not hydroelastic) | Hydroelastic modulus [Pa] |
+| `drake:hydroelastic_resolution_hint` | -1 (the radius) | Mesh edge length for spheres and capsules [m] |
+| `drake:hydroelastic_margin` | 0 | Hydroelastic margin [m] |
+| `drake:hydroelastic_tessellation_strategy` | 0 | Sphere interior: 0 single vertex, 1 dense |
 
 **Per fixed tendon**, one row per tendon added with `builder.add_custom_values`:
 
@@ -208,9 +266,15 @@ compensation.
 **Contact**
 
 - The solver only uses the `Contacts` produced by
-  `newton.CollisionPipeline` at the input state, or `None` to disable
-  contact for a step. Body-pair contact reduction in the pipeline is not
-  supported.
+  `newton.CollisionPipeline` or `HydroelasticPipeline` at the input state,
+  or `None` to disable contact for a step. Body-pair contact reduction in
+  Newton's pipeline is not supported.
+- Hydroelastic contact covers compliant boxes, spheres, and capsules, and
+  rigid `PLANE` half-spaces. Any other compliant shape, or a plane with a
+  modulus, is rejected. To mix it with point contact, build the
+  `CollisionPipeline` with `broad_phase="explicit"` on
+  `hydro.remaining_shape_pairs()` and append the hydroelastic contacts with
+  `collide(..., append=True)`, so no shape pair gets both.
 - The per-world contact budget is fixed at construction
   (`DrakeParams.max_rigid_contacts`, default from Newton's estimate).
   Contacts beyond it are dropped with a device-side warning. Large scenes with 
