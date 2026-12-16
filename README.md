@@ -85,6 +85,77 @@ solver, for instance:
 uv run --extra examples python examples/newton_example_shim.py robot_anymal_d
 ```
 
+### Trajectory optimization and system identification
+
+These examples record hydroelastic collision and the implicit solve on a
+Warp tape. On CUDA devices with memory pools, they capture the forward and
+backward passes in a graph and replay it on each evaluation. See
+[Differentiating a rollout](#differentiating-a-rollout) for the tape setup.
+
+- [Trajectory optimization](examples/trajopt/trajectory.py): an orange
+  striker pushes a blue ball in zero gravity. L-BFGS-B chooses four 12 ms
+  striker forces, each bounded to ±20 N along x and z, to move the ball
+  45 mm forward and 10 mm up in 96 ms. The viewer shows the predicted path
+  in white and the goal in green.
+- [Bouncing ball](examples/trajopt/bounce.py): Newton's `diffsim_ball`
+  scene, renderer and loss plot with DrakeWarp impacts. Gradient descent
+  adjusts the launch velocity and initial spin, starting from
+  (0, 7.5, −5) m/s and (0, 12, 0) rad/s, to minimize the squared distance
+  to the target. The shot hits the floor once and then the front face of
+  the wall, both with μ = 0.1. The flights between impacts are solved
+  analytically, and each impact takes 64 hydroelastic steps of 0.4 ms.
+  Dark dots on the sphere show its orientation.
+- [Allegro cube reorientation](examples/trajopt/allegro.py): a palm-up
+  Allegro left hand rolls a free 50 mm cube through a −170° turn about
+  world Y. Projected Adam optimizes eight knots of 16 finger joint targets
+  over 0.7 s, starting from a neutral grasp. The loss measures cube pose
+  error at three samples in the last 60 ms. The hand's collision meshes are
+  replaced by fitted hydroelastic boxes, and hand self-collision is off.
+- [System identification](examples/trajopt/system_id.py): L-BFGS-B fits a
+  uniform block's mass and its block–ground friction coefficient to four
+  throws with different orientations and spins. A known 50 ms push makes
+  mass observable, and sliding and tumbling reveal friction. The first
+  550 ms become 44 clips of 50 ms, simulated in parallel worlds. Each clip
+  starts at the exact synthetic pose and velocity, and the loss compares
+  positions to tracks with 0.5 mm Gaussian noise. The last 450 ms test the
+  fit from launch, without resets.
+
+Run from the repository root:
+
+```sh
+uv run --extra examples python -m examples.trajopt.trajectory
+uv run --extra examples python examples/newton_example_shim.py diffsim_ball
+uv run --extra examples python -m examples.trajopt.allegro
+uv run --extra examples python -m examples.trajopt.system_id
+```
+
+Append `--viewer null --num-frames 80 --test` to the trajectory, ball and
+identification commands to run headlessly. These runs compare each
+parameter type against central differences with fresh collisions and check
+the final estimate or target error. For Allegro, `--viewer null
+--num-frames 1 --test` checks a final-knot derivative, the joint target
+bounds, hand contact, and the 8 mm and 8° hold tolerances.
+
+- **Trajectory and identification.** `--iterations` sets the L-BFGS-B
+  budget (default 15). The identification replay alternates between the
+  initial guess and the fit. The striped orange block is the simulation;
+  the translucent blue block and dotted path are the noise-free reference.
+  In the GL side panel, **Compare** toggles the parameters at the current
+  time and **Next throw** skips ahead.
+- **Ball.** Following Newton's schedule, the viewer shows the first shot
+  and every 16th update. `--verbose` logs every update. `--slow-motion`
+  plays each 0.6 s shot over about 4.8 s, and adding `--render-fps 30`
+  halves the speed again. Playback speed does not change the physics.
+- **Allegro.** The example downloads Newton's `wonik_allegro` asset on
+  first use, and CUDA is recommended. The viewer plays the neutral grasp,
+  then the best trajectory every 10 iterations, and finally loops the
+  solution. `--playback-every N` changes that interval, and 0 plays only
+  the final solution; the null viewer skips previews. The wireframe cube
+  is the goal: match the gold corners. `--goal-position X Y Z` [m] and
+  `--goal-rpy R P Y` [degrees] change it. The default budget is 350
+  iterations with early stopping. Contact transitions can lead to
+  different local minima.
+
 ## Simulation Example
 
 This is a simple example that drops a sphere onto a ground plane. See the
@@ -115,9 +186,9 @@ for _ in range(240):
     state_in, state_out = state_out, state_in
 ```
 
-The public API is `SolverDrake`, `DrakeParams`, and `SolveStatus`. Their
-docstrings are the reference for inputs, reset, model-change notifications,
-graph capture, and result lifetimes.
+The solver API includes `SolverDrake`, `DrakeParams`, `SolveStatus` and
+`GradientStatus`. Their docstrings cover inputs, reset, model-change
+notifications, graph capture and result lifetimes.
 
 ## Model details
 
@@ -195,6 +266,92 @@ records every polygon for display; see `examples/hydroelastic_primitives.py`,
 `examples/benchmark_hydroelastic.py` for a timing comparison against
 Newton's SDF hydroelastic contacts.
 
+### Differentiating a rollout
+
+Vince Kurtz proposed and implemented the implicit velocity adjoint and
+fixed-topology hydroelastic contact derivatives in the
+[collaborator branch at 7b2a0f2](https://github.com/vincekurtz/drake-warp/tree/7b2a0f2d5ca9413c32d960ad55f358f26972d0aa).
+This integration extends the moving-contact derivative to finite rigid
+triangles. Run the CPU rebound example from the repository root with
+`uv run --frozen python examples/hydroelastic_gradient_check.py`. It compares
+the taped derivative with three centered differences in initial height.
+
+Record forward kinematics, collision and the step on the same Warp tape.
+For a hydroelastic model, allocate one state per time sample and one contact
+buffer per step. This example differentiates the final vertical velocity of
+body 0 with respect to the initial joint coordinates.
+
+```python
+import newton
+import warp as wp
+from drake_warp import DrakeParams, HydroelasticPipeline, SolverDrake
+
+hydro = HydroelasticPipeline(model)
+solver = SolverDrake(
+    model, config=DrakeParams(max_rigid_contacts=hydro.max_contacts_per_world)
+)
+states = [model.state(requires_grad=True) for _ in range(4)]
+buffers = [hydro.contacts(requires_grad=True) for _ in states[1:]]
+status = []
+with wp.Tape() as tape:
+    x = states[0]
+    newton.eval_fk(model, x.joint_q, x.joint_qd, x)
+    for i, contacts in enumerate(buffers):
+        hydro.collide(states[i], contacts)
+        solver.step(states[i], states[i + 1], None, contacts, 0.002)
+        status.append(solver.last_gradient_status)
+
+v = states[-1].body_qd
+seed = wp.zeros_like(v, requires_grad=False)
+seed[:1].fill_(wp.spatial_vector(0.0, 0.0, 1.0, 0.0, 0.0, 0.0))
+tape.backward(grads={v: seed})
+if any((s.numpy() < 0).any() for s in status):
+    raise RuntimeError("Invalid step gradient")
+dq = states[0].joint_q.grad
+```
+
+Set `requires_grad=True` on the controls, model fields or observables of
+interest. `SolverDrake.differentiable_inputs` lists the supported step
+inputs by owner. A physical scalar such as `dt` can receive gradients as a
+one-element float32 Warp array on the model device. Keep the recorded
+states, contact buffers and shape transforms unchanged through backward.
+Call `tape.zero()` before differentiating the same rollout again. Backward
+consumes the gradients of each step's outputs, so after it an intermediate
+state's `.grad` reads zero unless that array has `retain_grad` set.
+
+**Velocity solve.** For inputs x and accepted velocity v, write
+F(v, x) = ∇ℓ(v). The implicit function theorem gives the contribution
+−(∂F/∂x)ᵀ λ to the input gradient, where H λ = ∂L/∂v. The tape differentiates
+the residual, integration and requested outputs. It skips the Newton and
+line-search iterations. By default a recorded step factors the shifted,
+scaled Hessian at v for one backward solve. For stiff problems,
+`DrakeParams(require_stationarity=True)` checks the scaled gradient down to
+the float32 floor and refines the adjoint against the unshifted Hessian.
+Each recorded step has a `GradientStatus` per world. Negative values flag
+invalid derivatives, including failed forward solves.
+
+**Moving contact.** Backward replays just the tetrahedron pairs that emitted
+contacts. It differentiates [Drake’s pressure equilibrium plane](https://github.com/RobotLocomotion/drake/blob/e846fe231602e2702b17a519d347f439f7253773/geometry/proximity/field_intersection.cc)
+and integrates edge motion to recover changes in area and centroid.
+Witness points, normals and stiffness all contribute to gradients of body
+and shape poses. For two spheres sliding vertically past each other, the
+changing distribution of pressure across faces rotates the resultant force
+even when each individual face normal stays fixed.
+See the [finite-difference tests](tests/test_hydroelastic_gradients.py).
+
+For finite rigid surfaces the tape saves the triangle index and its
+intersecting tetrahedron or compliant half-space. Backward reconstructs the
+clipped polygon. Each edge follows either its rigid triangle or its static
+clipping plane in the compliant shape frame. Automatic point fallback raises
+`NotImplementedError` when pose derivatives of generated contacts are
+requested and the pipeline contains point fallback candidates.
+
+These derivatives are local to the active pairs and polygon topology.
+Contact creation, clipping transitions and changes of constraint branch can
+be nonsmooth. The hydroelastic meshes, pressure fields, material mixing and
+visualization buffers are fixed. An external collision engine must provide
+its own derivatives for gradients through its contact generation.
+
 ## Model attributes
 
 DrakeWarp reads Newton's generic model, state, and control fields as inputs. 
@@ -213,7 +370,9 @@ Solver-wide defaults and tolerances live in
 | `drake:contact_dissipation` | -1 (use `DrakeParams`) | Hunt–Crossley dissipation [s/m] |
 | `drake:friction_dynamic` | -1 (use `DrakeParams`) | Dynamic friction coefficient [-] |
 
-**Per shape**, read by `HydroelasticPipeline`:
+**Per shape**, read by `HydroelasticPipeline`. It also reads
+`drake:contact_dissipation`, whatever `use_shape_materials` is, with -1
+selecting `HydroelasticConfig.default_dissipation`.
 
 | Attribute | Default | Meaning |
 | --- | --- | --- |
@@ -303,14 +462,14 @@ compensation.
 - A failed solve does not raise. Check `solver.last_solve_result.ls_status`
   against `SolveStatus`. Result arrays borrow solver storage and are
   overwritten by the next step or graph replay.
-- The whole step is graph-capturable. The time step used during capture is
-  baked into the graph, and notifications that need a host-side refresh
-  raise inside a capture.
+- The whole step is graph-capturable. A host time step is constant during
+  replay. An array time step is read on each replay. Notifications that need
+  a host-side refresh raise inside a capture.
 
 **Numerics**
 
-- Device arrays are float32 throughout. Reverse-mode differentiation is not
-  supported; a state with `requires_grad` is rejected.
+- Physical state and solver arrays use float32. The implicit adjoint uses
+  float64 for residual accumulation and refinement.
 - Each world's Hessian is dense, so cost per Newton iteration grows with the
   cube of the degrees of freedom in one world. Hundreds of DOFs per world is
   the practical range.

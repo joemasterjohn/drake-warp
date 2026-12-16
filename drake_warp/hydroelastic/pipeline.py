@@ -12,12 +12,14 @@ to the host, so `collide` can be captured in a graph.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import numpy as np
 import warp as wp
-from newton import CollisionPipeline, Contacts, GeoType
+from newton import CollisionPipeline, Contacts, GeoType, Model
 
+from drake_warp._warp_internal import active_tape, use_tape
+from drake_warp.hydroelastic.adjoint import contact_adjoint
 from drake_warp.hydroelastic.geometry import (
     COMPLIANT_GEO_TYPES,
     CompliantGeometry,
@@ -46,6 +48,15 @@ wp.set_module_options({"enable_backward": False})
 PAIR_KIND_RIGID_SURFACE = 2
 
 
+def _contact_fields(contacts):
+    return [
+        contacts.rigid_contact_point0,
+        contacts.rigid_contact_point1,
+        contacts.rigid_contact_normal,
+        contacts.rigid_contact_stiffness,
+    ]
+
+
 @dataclass(frozen=True, kw_only=True)
 class HydroelasticConfig:
     """Settings of a `HydroelasticPipeline`."""
@@ -59,8 +70,10 @@ class HydroelasticConfig:
     default_dissipation: float = 10.0
     """Hunt–Crossley dissipation d [s/m] of a shape without a
     `drake:contact_dissipation` attribute. Pairs combine it as Drake does,
-    weighted by the other shape's modulus. Keep it equal to
-    `DrakeParams.contact_dissipation`."""
+    weighted by the other shape's modulus. The solver's
+    `DrakeParams.contact_dissipation` does not apply to hydroelastic
+    contacts, so set both to the same value for consistent point and
+    hydroelastic contact."""
 
     max_contacts_per_world: int | None = None
     """Contact capacity of the buffers `contacts()` allocates, per world
@@ -190,7 +203,7 @@ class HydroelasticPipeline:
         NotImplementedError: Unsupported compliant geometry or surface pair.
     """
 
-    def __init__(self, model, config: HydroelasticConfig | None = None):
+    def __init__(self, model: Model, config: HydroelasticConfig | None = None):
         if config is None:
             config = HydroelasticConfig()
         if not isinstance(config, HydroelasticConfig):
@@ -262,6 +275,19 @@ class HydroelasticPipeline:
             else 0.0
             for m in pairs[finite, 0]
         ]
+        self.plane_gradient_data = wp.array(
+            [
+                (
+                    p.modulus / p.slab_thickness
+                    if self.soft_planes[i]
+                    else 0.0,
+                    p.margin,
+                )
+                for i, p in enumerate(self.properties)
+            ],
+            dtype=wp.vec2,
+            device=self.device,
+        )
         self.plane_slopes = wp.array(slopes, dtype=float, device=self.device)
         self.plane_margins = wp.array(
             [self.properties[m].margin for m in pairs[finite, 0]],
@@ -307,7 +333,6 @@ class HydroelasticPipeline:
 
         dev = self.device
         pair_data = HydroelasticPairData()
-        pair_data.num_pairs = self.volume_pair_count
         pair_data.active_capacity = int(self.active_capacity)
         n = max(self.volume_pair_count, 1)
         pair_data.pair_shape_M = wp.array(
@@ -346,13 +371,14 @@ class HydroelasticPipeline:
             self.candidate_capacity, dtype=wp.vec3i, device=dev
         )
         self.candidates = candidates
-        # The polygon kernel strides over the live candidates; a launch of a
-        # few thousand blocks saturates a GPU without idling on empty slots.
+        # The polygon kernel strides over the live candidates with at most
+        # 256·1024 threads.
         self._polygon_threads = min(self.candidate_capacity, 256 * 1024)
 
         self._allocate_surface(max(self.contact_capacity, 1))
 
         self._outputs: dict[int, tuple[object, HydroelasticContactOutput]] = {}
+        self._empty_tets = wp.empty(0, dtype=wp.vec2i, device=dev)
         self.last_contacts: Contacts | None = None
 
     def _allocate_surface(self, surface: int) -> None:
@@ -539,11 +565,19 @@ class HydroelasticPipeline:
 
     # -- Buffers --------------------------------------------------------------
 
-    def contacts(self, rigid_contact_max: int | None = None) -> Contacts:
+    def contacts(
+        self,
+        rigid_contact_max: int | None = None,
+        *,
+        requires_grad: bool | None = None,
+    ) -> Contacts:
         """Allocate a `newton.Contacts` buffer sized for this pipeline.
 
         The buffer has per-contact stiffness and a `rigid_contact_dissipation`
-        array [s/m], which the solver reads for hydroelastic contacts.
+        array [s/m], which the solver reads for hydroelastic contacts. With
+        `output_contact_surface`, a buffer larger than any before it
+        reallocates the surface output, so capture graphs after allocating
+        every buffer.
 
         Args:
             rigid_contact_max: Capacity [-]; `None` uses this pipeline's
@@ -551,6 +585,11 @@ class HydroelasticPipeline:
                 `newton.CollisionPipeline` (see `remaining_shape_pairs`)
                 takes that pipeline's `rigid_contact_max`, which must then
                 also hold the hydroelastic faces appended after it.
+            requires_grad: Allocate gradients on the two witness points,
+                normal and stiffness. Defaults to `model.requires_grad`.
+
+        Returns:
+            A new buffer on the model's device.
         """
         capacity = (
             self.contact_capacity
@@ -564,15 +603,22 @@ class HydroelasticPipeline:
             # The polygon buffers must cover every slot of the buffer.
             self._allocate_surface(capacity)
             self._outputs.clear()
+        if requires_grad is None:
+            requires_grad = self.model.requires_grad
         contacts = Contacts(
             capacity,
             0,
+            requires_grad=requires_grad,
             per_contact_shape_properties=True,
             device=self.device,
         )
         contacts.rigid_contact_dissipation = wp.full(
             capacity, -1.0, dtype=wp.float32, device=self.device
         )
+        if requires_grad:
+            # Newton only allocates gradients on soft contacts.
+            for array in _contact_fields(contacts):
+                array.requires_grad = True
         return contacts
 
     def remaining_shape_pairs(self) -> wp.array:
@@ -590,10 +636,12 @@ class HydroelasticPipeline:
         """
         return wp.array(self._remaining, dtype=wp.vec2i, device=self.device)
 
-    def _output_for(self, contacts: Contacts) -> HydroelasticContactOutput:
+    def _output_for(
+        self, contacts: Contacts, *, cache: bool
+    ) -> HydroelasticContactOutput:
         """The kernel output struct aliasing `contacts`' arrays, cached per
         buffer."""
-        cached = self._outputs.get(id(contacts))
+        cached = self._outputs.get(id(contacts)) if cache else None
         if cached is not None and cached[0] is contacts:
             return cached[1]
         stiffness = getattr(contacts, "rigid_contact_stiffness", None)
@@ -640,7 +688,9 @@ class HydroelasticPipeline:
         out.surface_area = self.surface_area
         out.surface_pressure = self.surface_pressure
         out.surface_nhat_BA_W = self.surface_nhat_BA_W
-        self._outputs[id(contacts)] = (contacts, out)
+        out.gradient_tets = self._empty_tets
+        if cache:
+            self._outputs[id(contacts)] = (contacts, out)
         return out
 
     def _launch(self, kernel, dim, inputs):
@@ -659,17 +709,80 @@ class HydroelasticPipeline:
         per-contact stiffness and dissipation are reset so the solver treats
         them as point contacts.
 
+        With a Warp tape and `contacts(requires_grad=True)`, propagate
+        contact gradients to `state.body_q` and `model.shape_transform` if
+        these require gradients. Use distinct states and contact buffers
+        for each step. Keep the states, buffers and shape transforms
+        unchanged through backward. Rotation gradients are tangent to
+        the unit quaternion sphere. Derivatives hold the active
+        tetrahedra, rigid triangles and polygon topology fixed. Materials,
+        meshes, visualization and preexisting point contacts are constant.
+
         Args:
             state: The Newton state at step n.
             contacts: A buffer from `contacts()`, or any `newton.Contacts`
                 with per-contact stiffness.
-            append: Keep existing point contacts in surface-only mode.
+            append: Keep the contacts already in the buffer.
 
         Raises:
-            ValueError: An automatic point pipeline owns the buffer prefix
-                and `append=True` was requested.
+            NotImplementedError: A tape requests contact pose derivatives
+                and the pipeline has automatic
+                point fallback candidates. The check uses model topology.
+            ValueError: `contacts` lacks per-contact stiffness,
+                or exceeds the contact surface buffers.
         """
-        out = self._output_for(contacts)
+        tape = active_tape()
+        # Taped buffers belong to individual steps. Let them expire with
+        # the tape instead of caching the entire trajectory.
+        out = self._output_for(contacts, cache=tape is None)
+        if tape is None:
+            self._collide(state, contacts, out, append, self._launch)
+            return
+        fields = _contact_fields(contacts)
+        poses = [state.body_q, self.model.shape_transform]
+        inputs = [x for x in poses if x.requires_grad]
+        outputs = [x for x in fields if x.requires_grad]
+        if inputs and outputs and self.point_pipeline is not None:
+            raise NotImplementedError(
+                "Contact pose gradients for automatic point fallback "
+                "are unsupported."
+            )
+        with use_tape(None):
+            if inputs and outputs:
+                out.gradient_tets = wp.empty(
+                    out.capacity,
+                    dtype=wp.vec2i,
+                    device=self.device,
+                )
+
+                def backward():
+                    wp.launch(
+                        contact_adjoint,
+                        dim=out.capacity,
+                        inputs=[
+                            self.geometry,
+                            self.rigid_surfaces._vertices,
+                            self.plane_gradient_data,
+                            self.model.shape_body,
+                            *poses,
+                            out,
+                            *(x.grad for x in fields),
+                            wp.vec4i(*(int(x.retain_grad) for x in fields)),
+                            *(x.grad for x in poses),
+                        ],
+                        device=self.device,
+                    )
+
+                tape.record_func(backward, inputs + outputs)
+            self._collide(
+                state,
+                contacts,
+                out,
+                append,
+                partial(wp.launch, device=self.device),
+            )
+
+    def _collide(self, state, contacts, out, append, launch):
         if self.point_pipeline is not None:
             if append:
                 raise ValueError(
@@ -678,7 +791,7 @@ class HydroelasticPipeline:
             self.point_pipeline.collide(state, contacts)
             append = True
         if append:
-            self._launch(
+            launch(
                 _reset_point_contact_materials,
                 dim=out.capacity,
                 inputs=[
@@ -703,7 +816,7 @@ class HydroelasticPipeline:
             self.plane_margins,
         )
         if self.volume_pair_count > 0:
-            self._launch(
+            launch(
                 hydroelastic_cull_pairs,
                 dim=self.volume_pair_count,
                 inputs=[
@@ -715,29 +828,27 @@ class HydroelasticPipeline:
                 ],
             )
             if self.has_half_space_pairs:
-                self._launch(
+                launch(
                     hydroelastic_half_space_contacts,
                     dim=(self.active_capacity, self.max_tets),
                     inputs=[
                         self.geometry,
                         self.pair_data,
-                        int(self.max_tets),
                         state.body_q,
                         out,
                     ],
                 )
             if self.has_compliant_pairs:
-                self._launch(
+                launch(
                     hydroelastic_find_candidates,
                     dim=(self.active_capacity, self.max_tets),
                     inputs=[
                         self.geometry,
                         self.pair_data,
-                        int(self.max_tets),
                         self.candidates,
                     ],
                 )
-                self._launch(
+                launch(
                     hydroelastic_candidate_polygons,
                     dim=self._polygon_threads,
                     inputs=[
@@ -749,7 +860,7 @@ class HydroelasticPipeline:
                         int(self._polygon_threads),
                     ],
                 )
-        self._launch(
+        launch(
             _warn_overflow,
             dim=1,
             inputs=[
