@@ -650,6 +650,105 @@ def test_mixed_pipelines_share_one_buffer(test, device):
     )
 
 
+def test_automatic_point_fallback(test, device):
+    """Two resting spheres share a plane. Only one has a volume field."""
+    builder = _builder()
+    plane = builder.add_ground_plane()
+    compliant = builder.add_shape_sphere(
+        _add_body(builder, (0.0, 0.0, 0.045)),
+        radius=0.05,
+        custom_attributes=_hydro(),
+    )
+    rigid = builder.add_shape_sphere(
+        _add_body(builder, (0.5, 0.0, 0.045)),
+        radius=0.05,
+    )
+    model = builder.finalize(device=device)
+    pipeline, contacts, _, count = _collide(
+        model,
+        HydroelasticConfig(with_fallback=True, output_contact_surface=True),
+    )
+    for _ in range(2):
+        pairs = np.stack(
+            [
+                contacts.rigid_contact_shape0.numpy()[:count],
+                contacts.rigid_contact_shape1.numpy()[:count],
+            ],
+            axis=1,
+        )
+        points = np.all(
+            np.sort(pairs, axis=1) == sorted((rigid, plane)), axis=1
+        )
+        faces = np.all(
+            np.sort(pairs, axis=1) == sorted((compliant, plane)), axis=1
+        )
+        test.assertTrue(points.any() and faces.any() and (points | faces).all())
+        counts = pipeline.surface_vertex_count.numpy()[:count]
+        test.assertTrue(
+            (counts[points] == 0).all() and (counts[faces] >= 3).all()
+        )
+        stiffness = contacts.rigid_contact_stiffness.numpy()[:count]
+        test.assertTrue(
+            (stiffness[points] == 0).all() and (stiffness[faces] > 0).all()
+        )
+        pipeline.collide(model.state(), contacts)
+        count = int(contacts.rigid_contact_count.numpy()[0])
+
+
+def test_authored_mesh_and_primitives(test, device):
+    """All finite compliant representations intersect a rigid plane."""
+    from drake_warp.hydroelastic import HydroelasticMesh
+    from drake_warp.hydroelastic.meshes import make_box_volume_mesh
+
+    builder = _builder()
+    builder.add_ground_plane()
+    volume = make_box_volume_mesh([0.1, 0.1, 0.1])
+    source = HydroelasticMesh(
+        newton.TetMesh(volume.vertices, volume.tets.ravel())
+    )
+    shapes = []
+    for i, (add, kwargs) in enumerate(
+        [
+            (builder.add_shape_ellipsoid, dict(rx=0.1, ry=0.2, rz=0.1)),
+            (builder.add_shape_cylinder, dict(radius=0.1, half_height=0.1)),
+            (builder.add_shape_mesh, dict(mesh=source)),
+            (builder.add_shape_convex_hull, dict(mesh=source)),
+        ]
+    ):
+        body = _add_body(builder, (i, 0.0, 0.08))
+        shapes.append(add(body, **kwargs, custom_attributes=_hydro()))
+    model = builder.finalize(device=device)
+    pipeline, contacts, _, count = _collide(model)
+    shape_ids = contacts.rigid_contact_shape0.numpy()[:count]
+    for shape in shapes:
+        mask = shape_ids == shape
+        test.assertTrue(mask.any())
+        force = (
+            pipeline.surface_area.numpy()[:count][mask]
+            * pipeline.surface_pressure.numpy()[:count][mask]
+        )
+        test.assertGreater(force.sum(), 0)
+    g = pipeline.geometries[pipeline.shape_geometry[shapes[2]]]
+    np.testing.assert_array_equal(g.mesh.tets, volume.tets)
+
+
+def test_all_rigid_fallback(test, device):
+    builder = _builder()
+    builder.add_ground_plane()
+    builder.add_shape_box(
+        _add_body(builder, (0.0, 0.0, 0.04)), hx=0.05, hy=0.05, hz=0.05
+    )
+    model = builder.finalize(device=device)
+    pipeline, contacts, _, count = _collide(
+        model, HydroelasticConfig(with_fallback=True)
+    )
+    test.assertEqual(pipeline.num_pairs, 0)
+    test.assertGreater(count, 0)
+    test.assertTrue(
+        (contacts.rigid_contact_stiffness.numpy()[:count] == 0).all()
+    )
+
+
 # --- Rejections -------------------------------------------------------------
 
 
@@ -667,12 +766,12 @@ def test_rejections(test, device):
     b = _add_body(builder, (0.0, 0.0, 0.5))
     builder.add_shape_sphere(b, radius=0.05, custom_attributes=_hydro())
     model = builder.finalize(device=device)
-    with test.assertRaises(NotImplementedError):
-        HydroelasticPipeline(model)  # compliant half-space
+    with test.assertRaisesRegex(ValueError, "slab thickness"):
+        HydroelasticPipeline(model)  # compliant half-space needs thickness
 
     builder = _builder()
     b = _add_body(builder, (0.0, 0.0, 0.5))
-    builder.add_shape_cylinder(
+    builder.add_shape_cone(
         b, radius=0.05, half_height=0.1, custom_attributes=_hydro()
     )
     model = builder.finalize(device=device)
@@ -733,6 +832,9 @@ for _name, _fn in (
         "test_replicated_worlds_do_not_interact",
         test_replicated_worlds_do_not_interact,
     ),
+    ("test_automatic_point_fallback", test_automatic_point_fallback),
+    ("test_all_rigid_fallback", test_all_rigid_fallback),
+    ("test_authored_mesh_and_primitives", test_authored_mesh_and_primitives),
     ("test_rejections", test_rejections),
     (
         "test_mixed_pipelines_share_one_buffer",

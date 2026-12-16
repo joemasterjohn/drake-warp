@@ -12,8 +12,9 @@ Shape readers (Newton's conventions):
     BOX      `shape_scale` = (hx, hy, hz) half extents [m]
     SPHERE   `shape_scale` = (r, 0, 0)
     CAPSULE  `shape_scale` = (r, half_height, 0), axis along z
-    PLANE    boundary plane z = 0 of the shape frame, normal +z; treated as
-             an infinite rigid half-space whatever its display extents
+    CYLINDER (r, half_height, 0), axis along z
+    ELLIPSOID three semiaxes [m]
+    PLANE    boundary z = 0, outward normal +z, infinite in x and y
 
 Following Drake, a margin δ inflates the primitive by δ and the pressure
 field's zero level set stays on the original surface, so the mesh reaches δ
@@ -26,7 +27,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import warp as wp
-from newton import GeoType
+from newton import GeoType, Mesh, TetMesh
 
 from drake_warp.hydroelastic.kernels import (
     GRID_CELLS,
@@ -42,6 +43,11 @@ from drake_warp.hydroelastic.meshes import (
     make_box_volume_mesh,
     make_capsule_pressure_field,
     make_capsule_volume_mesh,
+    make_compliant_mesh,
+    make_cylinder_pressure_field,
+    make_cylinder_volume_mesh,
+    make_ellipsoid_pressure_field,
+    make_ellipsoid_volume_mesh,
     make_sphere_pressure_field,
     make_sphere_volume_mesh,
 )
@@ -51,7 +57,30 @@ COMPLIANT_GEO_TYPES = (
     int(GeoType.BOX),
     int(GeoType.SPHERE),
     int(GeoType.CAPSULE),
+    int(GeoType.CYLINDER),
+    int(GeoType.ELLIPSOID),
 )
+
+
+class HydroelasticMesh(Mesh):
+    """A Newton collision surface backed by an authored tetrahedral mesh.
+
+    Pass this mesh to `builder.add_shape_mesh` with a hydroelastic modulus.
+    Its surface supplies Newton's inertia and point-contact geometry. Its
+    original tetrahedra supply the hydroelastic pressure interpolation.
+    """
+
+    def __init__(self, volume: TetMesh):
+        """Construct the surface from a volume in the shape frame.
+
+        Args:
+            volume: Positively oriented tetrahedra with interior vertices.
+                Vertex positions are in meters.
+        """
+        self.tet_indices = volume.tet_indices.copy().reshape(-1, 4)
+        super().__init__(
+            volume.vertices, volume.compute_surface_triangles(self.tet_indices)
+        )
 
 
 @dataclass(frozen=True)
@@ -64,13 +93,17 @@ class HydroelasticShapeProperties:
         resolution_hint: Mesh edge-length hint [m]; non-positive selects the
             default, the primitive's radius.
         margin: Hydroelastic margin δ [m].
-        tessellation_strategy: `TessellationStrategy` for spheres.
+        tessellation_strategy: Sphere and ellipsoid refinement strategy.
+        slab_thickness: Depth [m] at which a compliant plane reaches E.
+        rigid: Include this rigid surface in surface-only mode.
     """
 
     modulus: float
     resolution_hint: float
     margin: float
     tessellation_strategy: TessellationStrategy
+    slab_thickness: float = -1.0
+    rigid: bool = False
 
     @property
     def is_compliant(self) -> bool:
@@ -257,6 +290,7 @@ def make_compliant_geometry(
     geo_type: int,
     scale,
     properties: HydroelasticShapeProperties,
+    source=None,
 ) -> CompliantGeometry:
     """Build the Drake compliant representation of one primitive shape.
 
@@ -299,11 +333,35 @@ def make_compliant_geometry(
         inflated = radius + margin
         mesh = make_capsule_volume_mesh(inflated, length, hint)
         field = make_capsule_pressure_field(inflated, length, mesh, E, margin)
+    elif geo_type == int(GeoType.CYLINDER):
+        radius = float(scale[0]) + margin
+        length = 2.0 * (float(scale[1]) + margin)
+        mesh = make_cylinder_volume_mesh(
+            radius, length, _resolution_hint(properties, scale[0])
+        )
+        field = make_cylinder_pressure_field(radius, length, mesh, E, margin)
+    elif geo_type == int(GeoType.ELLIPSOID):
+        axes = scale + margin
+        mesh = make_ellipsoid_volume_mesh(
+            axes,
+            _resolution_hint(properties, max(scale)),
+            properties.tessellation_strategy,
+        )
+        field = make_ellipsoid_pressure_field(axes, mesh, E, margin)
+    elif geo_type in (GeoType.MESH, GeoType.CONVEX_MESH):
+        tets = getattr(source, "tet_indices", None)
+        if tets is not None and np.prod(scale) < 0:
+            tets = tets[:, [1, 0, 2, 3]]
+        mesh, field = make_compliant_mesh(
+            source.vertices * scale,
+            E,
+            margin,
+            tets=tets,
+            convex=geo_type == GeoType.CONVEX_MESH,
+        )
     else:
         raise NotImplementedError(
-            f"Shape {shape}: hydroelastic contact supports BOX, SPHERE, and "
-            f"CAPSULE compliant shapes and PLANE rigid half-spaces; got "
-            f"GeoType {geo_type}."
+            f"Shape {shape}: unsupported compliant GeoType {geo_type}."
         )
     lo, hi = mesh.element_bounds()
     return CompliantGeometry(
@@ -347,15 +405,23 @@ def read_shape_properties(model) -> list[HydroelasticShapeProperties]:
     hint = read("hydroelastic_resolution_hint", -1.0)
     margin = read("hydroelastic_margin", 0.0)
     strategy = read("hydroelastic_tessellation_strategy", 0.0)
+    thickness = read("hydroelastic_slab_thickness", -1.0)
+    rigid = read("hydroelastic_rigid", 0)
     out = []
     for s in range(count):
         if not np.isfinite(modulus[s]) or not np.isfinite(margin[s]):
             raise ValueError(
                 f"Shape {s}: hydroelastic attributes must be finite."
             )
+        if margin[s] < 0 or not np.isfinite(hint[s]):
+            raise ValueError(f"Shape {s}: invalid hydroelastic margin or hint.")
+        if rigid[s] and modulus[s] > 0:
+            raise ValueError(f"Shape {s}: both rigid and compliant.")
         out.append(
             HydroelasticShapeProperties(
                 modulus=float(modulus[s]),
+                slab_thickness=float(thickness[s]),
+                rigid=bool(rigid[s]),
                 resolution_hint=float(hint[s]),
                 margin=float(margin[s]),
                 tessellation_strategy=TessellationStrategy(int(strategy[s])),
@@ -366,6 +432,7 @@ def read_shape_properties(model) -> list[HydroelasticShapeProperties]:
 
 def build_compliant_geometries(
     model,
+    properties=None,
 ) -> tuple[list[CompliantGeometry], np.ndarray, np.ndarray]:
     """Build the compliant geometry of every hydroelastic shape of a model.
 
@@ -379,11 +446,10 @@ def build_compliant_geometries(
         shapes.
 
     Raises:
-        NotImplementedError: A hydroelastic shape is not a supported
-            primitive, or a plane was given a modulus (Drake does not support
-            compliant half-spaces against compliant meshes).
+        NotImplementedError: Unsupported compliant geometry.
     """
-    properties = read_shape_properties(model)
+    if properties is None:
+        properties = read_shape_properties(model)
     shape_type = np.asarray(model.shape_type.numpy(), dtype=np.int64).reshape(
         -1
     )
@@ -400,17 +466,22 @@ def build_compliant_geometries(
         if not props.is_compliant:
             continue
         if shape_half_space[s]:
-            raise NotImplementedError(
-                f"Shape {s}: a PLANE cannot be compliant; Drake supports "
-                "only rigid half-spaces against compliant meshes."
-            )
-        key = (int(shape_type[s]), tuple(shape_scale[s].tolist()), props)
+            continue  # An analytic pressure field needs no volume mesh.
+        source = model.shape_source[s]
+        key = (
+            int(shape_type[s]),
+            tuple(shape_scale[s].tolist()),
+            props,
+            id(source),
+        )
         index = by_key.get(key)
         if index is None:
             index = len(geometries)
             by_key[key] = index
             geometries.append(
-                make_compliant_geometry(s, shape_type[s], shape_scale[s], props)
+                make_compliant_geometry(
+                    s, shape_type[s], shape_scale[s], props, source
+                )
             )
         shape_geometry[s] = index
     return geometries, shape_geometry, shape_half_space

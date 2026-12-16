@@ -24,6 +24,7 @@ pressures are in Pa; E is the hydroelastic modulus [Pa] and δ the margin
 from __future__ import annotations
 
 import enum
+import itertools
 import math
 from dataclasses import dataclass
 
@@ -911,6 +912,99 @@ def make_capsule_pressure_field(
     return linear_field(mesh, values)
 
 
+def make_ellipsoid_volume_mesh(
+    axes,
+    resolution_hint: float,
+    tessellation_strategy=TessellationStrategy.SINGLE_INTERIOR_VERTEX,
+) -> VolumeMesh:
+    """Scale Drake's unit sphere using the inflated semiaxes [m]."""
+    axes = np.asarray(axes, dtype=float)
+    if axes.shape != (3,) or not np.all(axes > 0):
+        raise ValueError("Expected three positive ellipsoid semiaxes.")
+    level = sphere_refinement_level(float(max(axes)), resolution_hint)
+    unit = make_unit_sphere_mesh(level, tessellation_strategy)
+    return VolumeMesh(unit.vertices * axes, unit.tets)
+
+
+def make_ellipsoid_pressure_field(axes, mesh, hydroelastic_modulus, margin):
+    """Evaluate Drake's extent in coordinates scaled by the original axes."""
+    axes = np.asarray(axes, dtype=float)
+    if (
+        axes.shape != (3,)
+        or not np.all(axes > margin)
+        or hydroelastic_modulus <= 0
+    ):
+        raise ValueError("Expected semiaxes above margin and positive modulus.")
+    extent = 1 - np.linalg.norm(mesh.vertices / (axes - margin), axis=1)
+    if margin == 0:
+        extent[np.abs(extent) < 1e-14] = 0
+    return linear_field(mesh, hydroelastic_modulus * extent)
+
+
+def make_cylinder_volume_mesh(radius, length, resolution_hint) -> VolumeMesh:
+    """Tessellate a z-axis cylinder of full length [m] along its medial axis."""
+    if min(radius, length, resolution_hint) <= 0:
+        raise ValueError("Cylinder dimensions and resolution must be positive.")
+    h = length / 2
+    n = max(3, math.ceil(2 * math.pi * radius / resolution_hint))
+    vertices = [[0, 0, -h], [0, 0, h]]
+    for j in range(n):
+        theta = 2 * math.pi * j / n
+        x, y = radius * math.cos(theta), radius * math.sin(theta)
+        vertices.extend([[x, y, -h], [x, y, h]])
+    medial = len(vertices)
+    tolerance = distance_to_point_relative_tolerance(min(radius, h))
+    short = radius - h > tolerance
+    long = h - radius > tolerance
+    if long:
+        vertices.extend([[0, 0, radius - h], [0, 0, h - radius]])
+    else:
+        vertices.append([0, 0, 0])
+    if short:
+        for x, y, _ in vertices[2:medial:2]:
+            scale = (radius - h) / radius
+            vertices.append([scale * x, scale * y, 0])
+    elements = []
+    for j in range(n):
+        i = (j - 1) % n
+        bi, bj = 2 + 2 * i, 2 + 2 * j
+        ti, tj = bi + 1, bj + 1
+        if short:
+            mi, mj = medial + 1 + i, medial + 1 + j
+            elements.extend(_split_triangular_prism(0, bi, bj, medial, mi, mj))
+            elements.extend(_split_triangular_prism(medial, mi, mj, 1, ti, tj))
+            elements.extend(_split_triangular_prism(bi, mi, ti, bj, mj, tj))
+        else:
+            upper = medial + int(long)
+            elements.extend([[0, bi, bj, medial], [1, tj, ti, upper]])
+            if long:
+                elements.extend(
+                    _split_triangular_prism(medial, bi, bj, upper, ti, tj)
+                )
+            else:
+                elements.extend(_split_pyramid(ti, tj, bj, bi, medial))
+    return VolumeMesh(vertices, elements)
+
+
+def make_cylinder_pressure_field(
+    radius, length, mesh, hydroelastic_modulus, margin
+):
+    """Map depth below the cylinder boundary to pressure [Pa]."""
+    depth = min(radius, length / 2)
+    if depth <= margin or hydroelastic_modulus <= 0:
+        raise ValueError(
+            "Expected half sizes above margin and positive modulus."
+        )
+    vertices = mesh.vertices
+    distance = np.minimum(
+        radius - np.linalg.norm(vertices[:, :2], axis=1),
+        length / 2 - np.abs(vertices[:, 2]),
+    )
+    distance[mesh.boundary_triangles().ravel()] = 0
+    extent = np.minimum((distance - margin) / (depth - margin), 1)
+    return linear_field(mesh, hydroelastic_modulus * extent)
+
+
 __all__ = [
     "TET_FACE_VERTICES",
     "LinearField",
@@ -922,8 +1016,155 @@ __all__ = [
     "make_box_volume_mesh",
     "make_capsule_pressure_field",
     "make_capsule_volume_mesh",
+    "make_compliant_mesh",
+    "make_cylinder_pressure_field",
+    "make_cylinder_volume_mesh",
+    "make_ellipsoid_pressure_field",
+    "make_ellipsoid_volume_mesh",
     "make_sphere_pressure_field",
     "make_sphere_volume_mesh",
     "make_unit_sphere_mesh",
     "sphere_refinement_level",
 ]
+
+
+def _hull_volume(vertices, margin):
+    """Cone outward hull triangles to the enclosed volume's centroid."""
+    from scipy.spatial import ConvexHull, HalfspaceIntersection
+
+    hull = ConvexHull(vertices)
+    if margin:
+        planes = np.unique(hull.equations, axis=0)
+        planes[:, 3] -= margin
+        vertices = HalfspaceIntersection(
+            planes, vertices[hull.vertices].mean(axis=0)
+        ).intersections
+        hull = ConvexHull(vertices)
+    ids, faces = np.unique(hull.simplices, return_inverse=True)
+    faces = faces.reshape(-1, 3)
+    vertices = vertices[ids]
+    origin = vertices.mean(axis=0)
+    triangles = vertices[faces] - origin
+    weights = np.linalg.det(triangles)
+    reverse = weights < 0
+    faces[reverse] = faces[reverse, ::-1]
+    center = (
+        origin
+        + np.average(triangles.sum(axis=1), weights=abs(weights), axis=0) / 4
+    )
+    tets = np.column_stack((np.full(len(faces), len(vertices)), faces))
+    return VolumeMesh(np.vstack((vertices, center)), tets)
+
+
+def _surface_distance(point, triangles, normals):
+    """Shortest distance [m] to the union of closed triangles."""
+    edges = np.roll(triangles, -1, axis=1) - triangles
+    delta = point - triangles
+    inside = np.all(
+        np.einsum("fki,fi->fk", np.cross(edges, delta), normals) >= 0,
+        axis=1,
+    )
+    t = np.sum(delta * edges, axis=2) / np.sum(edges * edges, axis=2)
+    edge_distance = np.linalg.norm(
+        delta - np.clip(t, 0, 1)[:, :, None] * edges, axis=2
+    ).min(axis=1)
+    plane_distance = abs(np.sum(delta[:, 0] * normals, axis=1))
+    return np.where(inside, plane_distance, edge_distance).min()
+
+
+def _unit_displacement(normals):
+    """Minimum-norm displacement with outward projection ≥ 1 on each face."""
+    # In three dimensions at most three independent constraints are active.
+    normals = np.unique(normals, axis=0)
+    best = None
+    for count in range(1, min(3, len(normals)) + 1):
+        for indices in itertools.combinations(range(len(normals)), count):
+            active = normals[list(indices)]
+            u = np.linalg.lstsq(active, np.ones(count), rcond=None)[0]
+            if np.min(normals @ u) < 1 - 1e-10:
+                continue
+            if best is None or u @ u < best @ best:
+                best = u
+    return best
+
+
+def make_compliant_mesh(
+    vertices, hydroelastic_modulus, margin=0.0, *, tets=None, convex=False
+):
+    """Build a mesh and pressure field from scaled geometry-frame vertices [m].
+
+    Set convex for Drake Convex, irrespective of source connectivity. For
+    Drake Mesh, supply [T, 4] positively oriented source tetrahedra for a
+    volume asset, or omit connectivity for a triangle asset. The latter
+    uses its convex hull. E is in Pa and margin is in m.
+    """
+    if (
+        not np.isfinite(hydroelastic_modulus)
+        or hydroelastic_modulus <= 0
+        or not np.isfinite(margin)
+        or margin < 0
+    ):
+        raise ValueError(
+            "Expected positive finite modulus and nonnegative finite margin."
+        )
+    vertices = np.asarray(vertices, dtype=float)
+    mesh = (
+        _hull_volume(vertices, margin if convex else 0.0)
+        if convex or tets is None
+        else VolumeMesh(vertices, tets)
+    )
+    if not mesh.num_elements or not np.all(mesh.signed_volumes() > 0):
+        raise ValueError("Expected positive-volume tetrahedra.")
+    faces = mesh.boundary_triangles()
+    triangles = mesh.vertices[faces]
+    normals = np.cross(
+        triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]
+    )
+    normals /= np.linalg.norm(normals, axis=1)[:, None]
+    boundary = np.unique(faces)
+    interior = np.setdiff1d(np.unique(mesh.tets), boundary)
+    if not len(interior):
+        raise ValueError("Pressure mesh requires interior vertices.")
+    depth = np.array(
+        [
+            _surface_distance(mesh.vertices[i], triangles, normals)
+            for i in interior
+        ]
+    )
+    if depth.max() <= 0:
+        raise ValueError("Pressure mesh has no positive interior depth.")
+    values = np.full(mesh.num_vertices, -margin)
+    values[interior] = depth
+    values *= hydroelastic_modulus / depth.max()
+    if margin and not convex:
+        # Drake's Mesh inflates after sampling pressure on the original mesh.
+        owners = np.where(mesh.face_neighbors() < 0)[0]
+        positions = list(mesh.vertices.copy())
+        connectivity = mesh.tets.copy()
+        duplicated = []
+        for v in boundary:
+            incident = np.where(np.any(faces == v, axis=1))[0]
+            direction = _unit_displacement(normals[incident])
+            if direction is not None:
+                positions[v] = mesh.vertices[v] + margin * direction
+                continue
+            for j, owner in enumerate(np.unique(owners[incident])):
+                group = incident[owners[incident] == owner]
+                direction = _unit_displacement(normals[group])
+                if direction is None:
+                    raise ValueError("Degenerate incident tetrahedron.")
+                position = mesh.vertices[v] + margin * direction
+                if j:
+                    connectivity[owner, connectivity[owner] == v] = len(
+                        positions
+                    )
+                    positions.append(position)
+                    duplicated.append(v)
+                else:
+                    positions[v] = position
+        mesh = VolumeMesh(positions, connectivity)
+        keep = mesh.signed_volumes() > 0
+        if not keep.all():
+            mesh = VolumeMesh(positions, connectivity[keep])
+        values = np.concatenate((values, values[duplicated]))
+    return mesh, linear_field(mesh, values)

@@ -334,6 +334,8 @@ dependencies = [
     { name = "newton" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.2", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "scipy", version = "1.18.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "typing-extensions" },
     { name = "warp-lang" },
 ]
@@ -363,6 +365,7 @@ requires-dist = [
     { name = "newton", extras = ["examples"], marker = "extra == 'examples'", specifier = "==1.9.0rc1" },
     { name = "newton", extras = ["importers"], marker = "extra == 'importers'", specifier = "==1.9.0rc1" },
     { name = "numpy", specifier = ">=2.0,<3" },
+    { name = "scipy", specifier = ">=1.13,<2" },
     { name = "typing-extensions", specifier = ">=4.4" },
     { name = "warp-lang", specifier = ">=1.19.0,<1.20" },
 ]

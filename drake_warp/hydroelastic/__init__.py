@@ -4,9 +4,9 @@ A compliant hydroelastic geometry is a tetrahedral mesh of the shape with a
 piecewise-linear pressure field p(x) [Pa] that is zero on the surface and
 grows to the hydroelastic modulus E on the medial axis. Where two compliant
 geometries M and N overlap, the contact surface is the set where
-p_M = p_N; against a rigid half-space it is the part of the boundary plane
-inside the mesh. The surface is a polygon mesh, one convex polygon per
-intersecting tetrahedron pair, and each polygon becomes one contact of the
+p_M = p_N; against a rigid shape it is the part of the rigid surface
+inside the compliant domain. Each convex polygon belongs to one
+intersecting element pair and becomes one contact of the
 solver's contact constraint (`constraints/contact/`).
 
 Following Drake (`geometry/proximity/field_intersection.cc` and
@@ -39,13 +39,14 @@ sized by a resolution hint, and capsules a medial-axis mesh with a
 resolution hint on the rim. A margin δ inflates the primitive while keeping
 the zero pressure level set on the original surface. Shapes opt in through
 the `drake:hydroelastic_*` attributes (`attributes.py`); `PLANE` shapes are
-rigid half-spaces.
+rigid or compliant half-spaces.
 
 The public API is `HydroelasticPipeline`, `HydroelasticConfig`, and
 `register_hydroelastic_attributes`.
 """
 
 from drake_warp.hydroelastic.attributes import register_hydroelastic_attributes
+from drake_warp.hydroelastic.geometry import HydroelasticMesh
 from drake_warp.hydroelastic.pipeline import (
     HydroelasticConfig,
     HydroelasticPipeline,
@@ -53,6 +54,7 @@ from drake_warp.hydroelastic.pipeline import (
 
 __all__ = [
     "HydroelasticConfig",
+    "HydroelasticMesh",
     "HydroelasticPipeline",
     "register_hydroelastic_attributes",
 ]

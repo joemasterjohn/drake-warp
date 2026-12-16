@@ -15,14 +15,14 @@ from dataclasses import dataclass
 
 import numpy as np
 import warp as wp
-from newton import Contacts, ShapeFlags
+from newton import CollisionPipeline, Contacts, GeoType
 
-from drake_warp._newton_internal import test_group_pair
-from drake_warp.constraints.contact.patches.table import normalize_filter_pairs
 from drake_warp.hydroelastic.geometry import (
+    COMPLIANT_GEO_TYPES,
     CompliantGeometry,
     build_compliant_geometries,
     pack_geometries,
+    read_shape_properties,
 )
 from drake_warp.hydroelastic.kernels import (
     MAX_POLYGON_VERTICES,
@@ -37,18 +37,23 @@ from drake_warp.hydroelastic.kernels import (
     hydroelastic_half_space_contacts,
     hydroelastic_surface_mesh,
 )
-from drake_warp.intake.field_readers import shape_collision_filter_pairs
+from drake_warp.hydroelastic.rigid import RigidSurfaces
 from drake_warp.params import require_finite_float32
 
 wp.set_module_options({"enable_backward": False})
 
-_COLLIDE_SHAPES_FLAG = int(ShapeFlags.COLLIDE_SHAPES)
-_groups_can_collide = getattr(test_group_pair, "func", test_group_pair)
+PAIR_KIND_RIGID_SURFACE = 2
 
 
 @dataclass(frozen=True, kw_only=True)
 class HydroelasticConfig:
     """Settings of a `HydroelasticPipeline`."""
+
+    with_fallback: bool = False
+    """Compute Newton point contacts for eligible pairs without a surface.
+    Unmarked finite primitives and meshes act as rigid surfaces when paired
+    with a compliant shape. Explicit rigid shapes work in either mode.
+    """
 
     default_dissipation: float = 10.0
     """Hunt–Crossley dissipation d [s/m] of a shape without a
@@ -58,12 +63,12 @@ class HydroelasticConfig:
 
     max_contacts_per_world: int | None = None
     """Contact capacity of the buffers `contacts()` allocates, per world
-    [-]. `None` sums, over the busiest world's candidate pairs, the tetrahedron
-    counts of both shapes (one shape's count against a half-space). Pass the
-    same value as `DrakeParams.max_rigid_contacts`."""
+    [-]. The default sums element counts over the busiest world and adds
+    Newton's estimate when point contacts share the buffer. Use the same
+    capacity for `DrakeParams.max_rigid_contacts`."""
 
     max_active_pairs: int | None = None
-    """Shape pairs the narrow phase can process in one step [-]; `None`
+    """Volume–volume and volume–plane active pair capacity [-]. `None`
     admits every candidate pair. Smaller values shrink the narrow-phase
     launch; pairs beyond the limit are dropped with a device warning."""
 
@@ -98,6 +103,7 @@ def _reset_point_contact_materials(
     count: wp.array[int],
     stiffness: wp.array[wp.float32],
     dissipation: wp.array[wp.float32],
+    vertex_count: wp.array[int],
 ):
     """Mark the contacts already in the buffer as point contacts.
 
@@ -110,6 +116,8 @@ def _reset_point_contact_materials(
     if i < count[0]:
         stiffness[i] = wp.float32(0.0)
         dissipation[i] = wp.float32(-1.0)
+        if i < vertex_count.shape[0]:
+            vertex_count[i] = 0
 
 
 @wp.kernel
@@ -150,13 +158,13 @@ def _warn_overflow(
 class HydroelasticPipeline:
     """Computes Drake hydroelastic contact between a model's primitives.
 
-    Shapes opt in with `drake:hydroelastic_modulus` (see
-    `attributes.register_hydroelastic_attributes`). Every eligible pair of
-    two compliant shapes, or of a compliant shape and a PLANE, is a
-    candidate; eligibility follows Newton's `COLLIDE_SHAPES` flag, collision
-    groups, and filter pairs, and excludes shapes on the same body and shapes
-    in different worlds. Friction comes from the shapes' `shape_material_mu`
-    through the solver; dissipation from `drake:contact_dissipation`.
+    A positive `drake:hydroelastic_modulus` selects a compliant field.
+    Volume pairs intersect at equal pressure. A rigid surface clips against
+    a compliant volume or half-space. Newton's explicit pair list supplies
+    collision groups, body and world exclusions. With `with_fallback=True`
+    a Newton collision pipeline writes point contacts for remaining pairs.
+    The solver reads friction from the shapes and hydroelastic dissipation
+    from the per-contact buffer.
 
     Example:
 
@@ -176,9 +184,9 @@ class HydroelasticPipeline:
         config: Pipeline settings; `None` uses `HydroelasticConfig()`.
 
     Raises:
-        ValueError: No shape is hydroelastic, or an attribute is invalid.
-        NotImplementedError: A hydroelastic shape is not a BOX, SPHERE, or
-            CAPSULE, or a PLANE was given a modulus.
+        ValueError: Invalid material, geometry, or missing compliant shape
+            in surface-only mode.
+        NotImplementedError: Unsupported compliant geometry or surface pair.
     """
 
     def __init__(self, model, config: HydroelasticConfig | None = None):
@@ -193,21 +201,31 @@ class HydroelasticPipeline:
         self.config = config
         self.device = model.device
 
+        self.properties = read_shape_properties(model)
         geometries, shape_geometry, shape_half_space = (
-            build_compliant_geometries(model)
+            build_compliant_geometries(model, self.properties)
         )
-        if not geometries:
+        compliant = np.array(
+            [p.is_compliant for p in self.properties], dtype=bool
+        )
+        self.soft_planes = shape_half_space & compliant
+        for m in np.flatnonzero(self.soft_planes):
+            thickness = self.properties[m].slab_thickness
+            if not np.isfinite(thickness) or thickness <= 0:
+                raise ValueError(
+                    f"Shape {m}: compliant plane needs positive slab thickness."
+                )
+        if not compliant.any() and not config.with_fallback:
             raise ValueError(
-                "HydroelasticPipeline: no shape has a positive "
-                "drake:hydroelastic_modulus. Register the attributes with "
-                "SolverDrake.register_custom_attributes(builder) and set it "
-                "on BOX, SPHERE, or CAPSULE shapes."
+                "A compliant shape or with_fallback=True is required."
             )
         self.geometries: list[CompliantGeometry] = geometries
         self.shape_geometry = shape_geometry
         self.shape_half_space = shape_half_space
         self.geometry = pack_geometries(geometries, shape_geometry, self.device)
-        self.max_tets = max(g.mesh.num_elements for g in geometries)
+        self.max_tets = max(
+            (g.mesh.num_elements for g in geometries), default=0
+        )
 
         pairs, kinds = self._candidate_pairs()
         self.candidate_pairs = pairs
@@ -217,12 +235,57 @@ class HydroelasticPipeline:
         self.has_compliant_pairs = bool(np.any(kinds == PAIR_KIND_COMPLIANT))
         dissipation = self._pair_dissipation()
 
+        finite = kinds == PAIR_KIND_RIGID_SURFACE
+        self.rigid_surfaces = RigidSurfaces(model, pairs[finite, 1])
+        self.rigid_pairs = wp.array(
+            pairs[finite], dtype=wp.vec2i, device=self.device
+        )
+        self.rigid_dissipation = wp.array(
+            dissipation[finite], dtype=float, device=self.device
+        )
+        slopes = [
+            self.properties[m].modulus / self.properties[m].slab_thickness
+            if self.soft_planes[m]
+            else 0.0
+            for m in pairs[finite, 0]
+        ]
+        self.plane_slopes = wp.array(slopes, dtype=float, device=self.device)
+        self.plane_margins = wp.array(
+            [self.properties[m].margin for m in pairs[finite, 0]],
+            dtype=float,
+            device=self.device,
+        )
+        pairs, kinds, dissipation = (
+            pairs[~finite],
+            kinds[~finite],
+            dissipation[~finite],
+        )
+        self.volume_pair_count = len(pairs)
+        self.point_pipeline = None
+        worlds = max(int(model.world_count), 1)
+        if config.with_fallback:
+            remaining = self.remaining_shape_pairs()
+            if len(remaining):
+                self.point_pipeline = CollisionPipeline(
+                    model,
+                    broad_phase="explicit",
+                    shape_pairs_filtered=remaining,
+                    rigid_contact_max=(
+                        config.max_contacts_per_world * worlds
+                        if config.max_contacts_per_world
+                        else None
+                    ),
+                )
         if config.max_active_pairs is None:
-            self.active_capacity = max(self.num_pairs, 1)
+            self.active_capacity = max(self.volume_pair_count, 1)
         else:
             self.active_capacity = int(config.max_active_pairs)
         if config.max_contacts_per_world is None:
             self.max_contacts_per_world = self._estimate_contacts_per_world()
+            if self.point_pipeline is not None:
+                self.max_contacts_per_world += (
+                    self.point_pipeline.rigid_contact_max + worlds - 1
+                ) // worlds
         else:
             self.max_contacts_per_world = int(config.max_contacts_per_world)
         self.contact_capacity = self.max_contacts_per_world * max(
@@ -231,9 +294,9 @@ class HydroelasticPipeline:
 
         dev = self.device
         pair_data = HydroelasticPairData()
-        pair_data.num_pairs = self.num_pairs
+        pair_data.num_pairs = self.volume_pair_count
         pair_data.active_capacity = int(self.active_capacity)
-        n = max(self.num_pairs, 1)
+        n = max(self.volume_pair_count, 1)
         pair_data.pair_shape_M = wp.array(
             np.resize(pairs[:, 0], n).astype(np.int32), dtype=int, device=dev
         )
@@ -332,60 +395,62 @@ class HydroelasticPipeline:
         of a compliant/half-space pair. Returns int arrays of shape [P, 2]
         and [P].
         """
-        model = self.model
-        count = int(model.shape_count)
-        shape_body = np.asarray(model.shape_body.numpy(), dtype=np.int64)
-        flags = np.asarray(model.shape_flags.numpy(), dtype=np.int64)
-        collide = (flags & _COLLIDE_SHAPES_FLAG) != 0
-        world_src = getattr(model, "shape_world", None)
-        if world_src is not None:
-            shape_world = np.asarray(world_src.numpy(), dtype=np.int64)
-        else:
-            shape_world = np.full(count, -1, dtype=np.int64)
-        group_src = getattr(model, "shape_collision_group", None)
-        groups = (
-            np.asarray(group_src.numpy(), dtype=np.int64)
-            if group_src is not None
-            else None
-        )
-        filtered = normalize_filter_pairs(shape_collision_filter_pairs(model))
-
-        compliant = self.shape_geometry >= 0
-        planes = np.asarray(self.shape_half_space, dtype=bool)
-        relevant = [
-            s
-            for s in range(count)
-            if collide[s] and (compliant[s] or planes[s])
+        source = self.model.shape_contact_pairs
+        if source is None:
+            raise ValueError(
+                "HydroelasticPipeline requires model.shape_contact_pairs."
+            )
+        eligible_pairs = source.numpy().reshape(-1, 2)
+        types = self.model.shape_type.numpy()
+        rigid_types = {
+            *COMPLIANT_GEO_TYPES,
+            GeoType.CONE,
+            GeoType.MESH,
+            GeoType.CONVEX_MESH,
+        }
+        finite_rigid = [
+            not p.is_compliant
+            and types[i] in rigid_types
+            and (p.rigid or self.config.with_fallback)
+            for i, p in enumerate(self.properties)
         ]
-        pairs: list[tuple[int, int]] = []
-        kinds: list[int] = []
-        for a_index, a in enumerate(relevant):
-            for b in relevant[a_index + 1 :]:
-                if not (compliant[a] or compliant[b]):
-                    continue  # Two half-spaces.
-                if shape_body[a] == shape_body[b]:
-                    continue  # Same body, or two world shapes.
-                if (
-                    shape_world[a] >= 0
-                    and shape_world[b] >= 0
-                    and shape_world[a] != shape_world[b]
-                ):
-                    continue
-                if (a, b) in filtered:
-                    continue
-                if groups is not None and not _groups_can_collide(
-                    int(groups[a]), int(groups[b])
-                ):
-                    continue
-                if compliant[a] and compliant[b]:
-                    pairs.append((a, b))
-                    kinds.append(PAIR_KIND_COMPLIANT)
-                elif compliant[a]:
-                    pairs.append((a, b))
-                    kinds.append(PAIR_KIND_HALF_SPACE)
-                else:
-                    pairs.append((b, a))
-                    kinds.append(PAIR_KIND_HALF_SPACE)
+        for i, p in enumerate(self.properties):
+            if p.rigid and types[i] != GeoType.PLANE and not finite_rigid[i]:
+                raise NotImplementedError(
+                    f"Shape {i}: unsupported rigid surface."
+                )
+        pairs = []
+        kinds = []
+        remaining = []
+        for a, b in eligible_pairs:
+            m, n = (a, b) if self.properties[a].is_compliant else (b, a)
+            if not self.properties[m].is_compliant:
+                remaining.append((a, b))
+                continue
+            if self.shape_geometry[m] >= 0 and self.shape_geometry[n] >= 0:
+                kind = PAIR_KIND_COMPLIANT
+            elif (
+                self.shape_geometry[m] >= 0
+                and self.shape_half_space[n]
+                and not self.soft_planes[n]
+            ):
+                kind = PAIR_KIND_HALF_SPACE
+            elif finite_rigid[n]:
+                kind = PAIR_KIND_RIGID_SURFACE
+            elif (
+                self.properties[n].is_compliant
+                and not self.config.with_fallback
+            ):
+                raise NotImplementedError(
+                    "Cannot compute a surface between a compliant half-space "
+                    "and another compliant shape."
+                )
+            else:
+                remaining.append((a, b))
+                continue
+            pairs.append((m, n))
+            kinds.append(kind)
+        self._remaining = np.asarray(remaining, dtype=np.int32).reshape(-1, 2)
         return (
             np.asarray(pairs, dtype=np.int64).reshape(-1, 2),
             np.asarray(kinds, dtype=np.int64),
@@ -419,7 +484,7 @@ class HydroelasticPipeline:
         out = np.zeros(self.num_pairs, dtype=np.float64)
         for i, (m, n) in enumerate(self.candidate_pairs):
             d_M = per_shape[m]
-            if self.pair_kinds[i] == PAIR_KIND_HALF_SPACE:
+            if self.pair_kinds[i] != PAIR_KIND_COMPLIANT:
                 out[i] = d_M
                 continue
             E_M = self.geometries[self.shape_geometry[m]].modulus
@@ -440,7 +505,13 @@ class HydroelasticPipeline:
         for (m, n), kind in zip(
             self.candidate_pairs, self.pair_kinds, strict=True
         ):
-            tets = self.geometries[self.shape_geometry[m]].mesh.num_elements
+            tets = (
+                self.geometries[self.shape_geometry[m]].mesh.num_elements
+                if self.shape_geometry[m] >= 0
+                else 0
+            )
+            if kind == PAIR_KIND_RIGID_SURFACE:
+                tets += int(self.rigid_surfaces.triangle_count[n])
             if kind == PAIR_KIND_COMPLIANT:
                 tets += self.geometries[
                     self.shape_geometry[n]
@@ -503,23 +574,8 @@ class HydroelasticPipeline:
         Returns:
             A `wp.vec2i` array of shape pairs on this pipeline's device.
 
-        Raises:
-            ValueError: The model has no `shape_contact_pairs`.
         """
-        source = getattr(self.model, "shape_contact_pairs", None)
-        if source is None:
-            raise ValueError(
-                "remaining_shape_pairs requires model.shape_contact_pairs."
-            )
-        pairs = np.asarray(source.numpy(), dtype=np.int64).reshape(-1, 2)
-        hydro = {(int(a), int(b)) for a, b in self.candidate_pairs} | {
-            (int(b), int(a)) for a, b in self.candidate_pairs
-        }
-        keep = np.array(
-            [(int(a), int(b)) not in hydro for a, b in pairs], dtype=bool
-        )
-        remaining = pairs[keep].astype(np.int32).reshape(-1, 2)
-        return wp.array(remaining, dtype=wp.vec2i, device=self.device)
+        return wp.array(self._remaining, dtype=wp.vec2i, device=self.device)
 
     def _output_for(self, contacts: Contacts) -> HydroelasticContactOutput:
         """The kernel output struct aliasing `contacts`' arrays, cached per
@@ -591,9 +647,20 @@ class HydroelasticPipeline:
             state: The Newton state at step n.
             contacts: A buffer from `contacts()`, or any `newton.Contacts`
                 with per-contact stiffness.
-            append: Keep the contacts already in the buffer.
+            append: Keep existing point contacts in surface-only mode.
+
+        Raises:
+            ValueError: An automatic point pipeline owns the buffer prefix
+                and `append=True` was requested.
         """
         out = self._output_for(contacts)
+        if self.point_pipeline is not None:
+            if append:
+                raise ValueError(
+                    "Automatic point contact fallback requires append=False."
+                )
+            self.point_pipeline.collide(state, contacts)
+            append = True
         if append:
             wp.launch(
                 _reset_point_contact_materials,
@@ -602,6 +669,7 @@ class HydroelasticPipeline:
                     contacts.rigid_contact_count,
                     out.rigid_contact_stiffness,
                     out.rigid_contact_dissipation,
+                    self.surface_vertex_count,
                 ],
                 device=self.device,
             )
@@ -610,10 +678,19 @@ class HydroelasticPipeline:
         self.pair_data.active_count.zero_()
         self.candidates.count.zero_()
         model = self.model
-        if self.num_pairs > 0:
+        self.rigid_surfaces.launch(
+            self.geometry,
+            out,
+            state.body_q,
+            self.rigid_pairs,
+            self.rigid_dissipation,
+            self.plane_slopes,
+            self.plane_margins,
+        )
+        if self.volume_pair_count > 0:
             wp.launch(
                 hydroelastic_cull_pairs,
-                dim=self.num_pairs,
+                dim=self.volume_pair_count,
                 inputs=[
                     self.geometry,
                     self.pair_data,

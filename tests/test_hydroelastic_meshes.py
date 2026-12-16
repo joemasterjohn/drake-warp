@@ -25,6 +25,11 @@ from drake_warp.hydroelastic.meshes import (
     make_box_volume_mesh,
     make_capsule_pressure_field,
     make_capsule_volume_mesh,
+    make_compliant_mesh,
+    make_cylinder_pressure_field,
+    make_cylinder_volume_mesh,
+    make_ellipsoid_pressure_field,
+    make_ellipsoid_volume_mesh,
     make_sphere_pressure_field,
     make_sphere_volume_mesh,
     make_unit_sphere_mesh,
@@ -330,6 +335,65 @@ class TestLinearFieldAndBvh(unittest.TestCase):
             else:
                 node = int(bvh.skip[node])
         self.assertIn(target, visited)
+
+
+class TestCylinderAndEllipsoid(unittest.TestCase):
+    def test_cylinder_medial_axis(self):
+        for length, per_sector in ((1.0, 9), (2.0, 4), (3.0, 5)):
+            mesh = make_cylinder_volume_mesh(1.0, length, 1.0)
+            _check_mesh(self, mesh, 7 * math.sin(2 * math.pi / 7) * length / 2)
+            self.assertEqual(mesh.num_elements, 7 * per_sector)
+            field = make_cylinder_pressure_field(1.0, length, mesh, 10.0, 0.1)
+            boundary = np.unique(mesh.boundary_triangles())
+            np.testing.assert_allclose(
+                field.values[boundary], -1 / (min(1.0, length / 2) - 0.1)
+            )
+            np.testing.assert_allclose(np.delete(field.values, boundary), 10.0)
+
+    def test_ellipsoid_extent(self):
+        axes = np.array([1.0, 2.0, 3.0])
+        mesh = make_ellipsoid_volume_mesh(axes, 6.0)
+        _check_mesh(self, mesh, 8.0)
+        field = make_ellipsoid_pressure_field(axes, mesh, 10.0, 0.1)
+        for vertex, pressure in zip(mesh.vertices, field.values, strict=True):
+            axis = np.argmax(np.abs(vertex))
+            expected = 10.0 if not vertex.any() else -1 / (axes[axis] - 0.1)
+            self.assertAlmostEqual(pressure, expected)
+
+
+class TestCompliantMesh(unittest.TestCase):
+    def test_hull_and_volume_source(self):
+        original = make_box_volume_mesh((1.0, 1.0, 1.0))
+        for convex, half_size in ((True, 1.1), (False, 1.0)):
+            mesh, field = make_compliant_mesh(
+                original.vertices, 10.0, 0.1, convex=convex
+            )
+            _check_mesh(self, mesh, 2.2**3)
+            self.assertAlmostEqual(field.values.max(), 10.0)
+            self.assertAlmostEqual(field.values.min(), -1.0 / half_size)
+        mesh, field = make_compliant_mesh(
+            original.vertices, 10.0, tets=original.tets
+        )
+        np.testing.assert_array_equal(mesh.tets, original.tets)
+        np.testing.assert_array_equal(
+            field.values[np.unique(mesh.boundary_triangles())], 0
+        )
+        with self.assertRaisesRegex(ValueError, "interior"):
+            make_compliant_mesh(
+                original.vertices[original.tets[0]], 10.0, tets=[[0, 1, 2, 3]]
+            )
+
+    def test_ellipsoid_strategy(self):
+        axes = np.array([1.0, 2.0, 3.0])
+        for strategy in TessellationStrategy:
+            mesh = make_ellipsoid_volume_mesh(
+                axes, 2.0, tessellation_strategy=strategy
+            )
+            sphere = make_sphere_volume_mesh(3.0, 2.0, strategy)
+            np.testing.assert_allclose(
+                mesh.vertices / axes, sphere.vertices / 3
+            )
+            np.testing.assert_array_equal(mesh.tets, sphere.tets)
 
 
 class TestCellGrid(unittest.TestCase):

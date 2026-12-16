@@ -143,22 +143,28 @@ in [AGENTS.md](AGENTS.md#deliberate-differences-from-drake-icf).
 
 ### Hydroelastic contact
 
-`HydroelasticPipeline` implements Drake's volumetric hydroelastic contact
-model for boxes, spheres, and capsules, with `PLANE` shapes as rigid
-half-spaces. Each compliant shape is tessellated with Drake's own
-generators and carries a linear pressure field that is zero on the surface
-and reaches the hydroelastic modulus on the medial axis. Where two shapes
-overlap, the contact surface is the set of points where the two pressure
-fields agree, one polygon per intersecting tetrahedron pair; against a
-half-space it is the slice of the mesh by the boundary plane. Each polygon
-becomes one contact of the frictional contact constraint, with the
-stiffness, signed distance, and dissipation Drake's discrete contact
-manager would assign it.
+`HydroelasticPipeline` computes contact surfaces between compliant pressure
+fields, or clips a rigid surface against a compliant pressure field. Each
+polygon contributes a contact at its area centroid with normal force equal
+to its area times centroid pressure. Supported compliant geometries are boxes,
+spheres, ellipsoids, cylinders, capsules, meshes, convex hulls and half-spaces.
 
-Shapes opt in with the `drake:hydroelastic_modulus` attribute [Pa]; spheres
-and capsules take a `drake:hydroelastic_resolution_hint` [m], and every
-shape may carry a `drake:hydroelastic_margin` [m]. The pipeline writes a
-standard `newton.Contacts` buffer, so it slots into the usual loop:
+Set `drake:hydroelastic_modulus` [Pa] on a compliant shape. Supply a positive
+`drake:hydroelastic_slab_thickness` [m] for a compliant plane. Its pressure
+at depth z is E z / thickness. A triangle asset uses its convex hull for
+compliance. For a nonconvex tetrahedral asset, pass
+`drake_warp.hydroelastic.HydroelasticMesh(volume)` to `add_shape_mesh`,
+where `volume` is a Newton TetMesh with interior vertices.
+
+A plane without a modulus is rigid. Set `drake:hydroelastic_rigid=True` to
+use a finite rigid surface in surface-only mode. In
+`HydroelasticConfig(with_fallback=True)`, finite primitives and triangle
+meshes without a modulus act as rigid surfaces by default. Newton produces
+point contacts for remaining eligible pairs, including rigid–rigid pairs and
+compliant planes paired with compliant volumes. A single call fills one
+shared buffer. As in Drake, two half-spaces have no finite contact patch.
+See [Drake's shape representations](https://github.com/RobotLocomotion/drake/blob/91abc4c9fe/geometry/proximity/hydroelastic_internal.cc)
+and [contact dispatch](https://github.com/RobotLocomotion/drake/blob/91abc4c9fe/geometry/proximity/hydroelastic_calculator.h).
 
 ```python
 from drake_warp import DrakeParams, HydroelasticPipeline, SolverDrake
@@ -212,9 +218,11 @@ Solver-wide defaults and tolerances live in
 | Attribute | Default | Meaning |
 | --- | --- | --- |
 | `drake:hydroelastic_modulus` | -1 (not hydroelastic) | Hydroelastic modulus [Pa] |
-| `drake:hydroelastic_resolution_hint` | -1 (the radius) | Mesh edge length for spheres and capsules [m] |
+| `drake:hydroelastic_resolution_hint` | -1 (the radius) | Mesh edge length for curved primitives [m] |
+| `drake:hydroelastic_rigid` | false | Build a finite rigid surface in surface-only mode |
+| `drake:hydroelastic_slab_thickness` | -1 (unset) | Required thickness for compliant half-space [m] |
 | `drake:hydroelastic_margin` | 0 | Hydroelastic margin [m] |
-| `drake:hydroelastic_tessellation_strategy` | 0 | Sphere interior: 0 single vertex, 1 dense |
+| `drake:hydroelastic_tessellation_strategy` | 0 | Sphere or ellipsoid interior: 0 single vertex, 1 dense |
 
 **Per fixed tendon**, one row per tendon added with `builder.add_custom_values`:
 
@@ -269,12 +277,11 @@ compensation.
   `newton.CollisionPipeline` or `HydroelasticPipeline` at the input state,
   or `None` to disable contact for a step. Body-pair contact reduction in
   Newton's pipeline is not supported.
-- Hydroelastic contact covers compliant boxes, spheres, and capsules, and
-  rigid `PLANE` half-spaces. Any other compliant shape, or a plane with a
-  modulus, is rejected. To mix it with point contact, build the
-  `CollisionPipeline` with `broad_phase="explicit"` on
-  `hydro.remaining_shape_pairs()` and append the hydroelastic contacts with
-  `collide(..., append=True)`, so no shape pair gets both.
+- For mixed point and hydroelastic contact, use
+  `HydroelasticConfig(with_fallback=True)`. For a caller-owned Newton
+  collision pipeline, use the surface-only mode, pass
+  `remaining_shape_pairs()` to its explicit broad phase, then append the
+  hydroelastic rows with `collide(..., append=True)`.
 - The per-world contact budget is fixed at construction
   (`DrakeParams.max_rigid_contacts`, default from Newton's estimate).
   Contacts beyond it are dropped with a device-side warning. Large scenes with 

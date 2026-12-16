@@ -9,6 +9,8 @@ HYDROELASTIC_ATTRIBUTES = (
     # name, dtype, default
     ("hydroelastic_modulus", wp.float32, -1.0),
     ("hydroelastic_resolution_hint", wp.float32, -1.0),
+    ("hydroelastic_rigid", wp.bool, False),
+    ("hydroelastic_slab_thickness", wp.float32, -1.0),
     ("hydroelastic_margin", wp.float32, 0.0),
     ("hydroelastic_tessellation_strategy", wp.int32, 0),
 )
@@ -19,16 +21,17 @@ def register_hydroelastic_attributes(builder: ModelBuilder) -> None:
 
     Call before adding shapes. The attributes are:
 
-    - `drake:hydroelastic_modulus` [Pa]: the hydroelastic modulus E. A
-      positive value makes a BOX, SPHERE, or CAPSULE shape compliant; the
-      default -1 leaves the shape out of hydroelastic contact. PLANE shapes
-      are rigid half-spaces and must keep the default.
-    - `drake:hydroelastic_resolution_hint` [m]: the target edge length of a
-      sphere's or capsule's mesh; -1 (default) uses the radius. Boxes use
-      Drake's medial-axis mesh and ignore it.
+    - `drake:hydroelastic_modulus` [Pa]: a positive value specifies a
+      compliant pressure field. The default is -1.
+    - `drake:hydroelastic_rigid`: opt a finite rigid surface into
+      surface-only contact. Planes are rigid by default.
+    - `drake:hydroelastic_slab_thickness` [m]: positive depth at which
+      a compliant plane reaches its modulus. Required for compliant planes.
+    - `drake:hydroelastic_resolution_hint` [m]: target edge length for
+      curved primitives. The default uses the radius or largest semiaxis.
     - `drake:hydroelastic_margin` [m]: the margin δ, default 0.
     - `drake:hydroelastic_tessellation_strategy`: 0 (default) for a single
-      interior vertex, 1 for dense interior vertices; spheres only.
+      interior vertex, 1 for dense interior vertices; spheres and ellipsoids.
 
     Registering twice is harmless.
 
