@@ -118,7 +118,7 @@ def make_rigid_surface(geo_type, scale, resolution_hint, source=None):
 
 
 @wp.func
-def _clip(poly: Polygon, normal: wp.vec3, origin: wp.vec3):
+def _clip(poly: Polygon, normal: wp.vec3, origin: wp.vec3, clip_face: int):
     """Keep normal·(x − origin) ≤ 0, inserting only strict edge crossings."""
     result = Polygon()
     for i in range(poly.n):
@@ -126,10 +126,19 @@ def _clip(poly: Polygon, normal: wp.vec3, origin: wp.vec3):
         b = poly.p[(i + 1) % poly.n]
         da = wp.dot(normal, a - origin)
         db = wp.dot(normal, b - origin)
+        face = (poly.faces >> (3 * i)) & 7
         if da <= 0.0:
+            label = face
+            if da == 0.0 and db > 0.0:
+                label = clip_face
+            result.faces |= label << (3 * result.n)
             result.p[result.n] = a
             result.n += 1
         if (da < 0.0 and db > 0.0) or (da > 0.0 and db < 0.0):
+            label = face
+            if da < 0.0:
+                label = clip_face
+            result.faces |= label << (3 * result.n)
             result.p[result.n] = a + (da / (da - db)) * (b - a)
             result.n += 1
     return result
@@ -153,7 +162,7 @@ def rigid_triangle_tet_contact(
             and wp.dot(normal, c - origin) == 0.0
         ):
             return Polygon()
-        poly = _clip(poly, normal, origin)
+        poly = _clip(poly, normal, origin, f)
         if poly.n < 3:
             return Polygon()
     return poly
@@ -161,7 +170,21 @@ def rigid_triangle_tet_contact(
 
 @wp.func
 def rigid_triangle_half_space_contact(poly: Polygon, margin: float):
-    return _clip(poly, wp.vec3(0.0, 0.0, 1.0), wp.vec3(0.0, 0.0, margin))
+    return _clip(poly, wp.vec3(0.0, 0.0, 1.0), wp.vec3(0.0, 0.0, margin), 0)
+
+
+@wp.func
+def _rigid_triangle(vertices: wp.array[wp.vec3], tri: int, X_MN: wp.transform):
+    """Transform the N-frame face to M, retaining its three edge labels."""
+    triangle = Polygon()
+    triangle.faces = 4 | (5 << 3) | (6 << 6)
+    triangle.n = 3
+    start = 3 * tri
+    for j in range(3):
+        triangle.p[j] = wp.transform_point(X_MN, vertices[start + j])
+    a = vertices[start]
+    normal_N = wp.cross(vertices[start + 1] - a, vertices[start + 2] - a)
+    return triangle, wp.normalize(wp.transform_vector(X_MN, normal_N))
 
 
 @wp.kernel
@@ -196,16 +219,8 @@ def _contacts(
         wp.transform_inverse(X_WM),
         _shape_pose(n, shape_body, shape_transform, body_q),
     )
-    triangle = Polygon()
-    triangle.n = 3
-    for i in range(3):
-        triangle.p[i] = wp.transform_point(X_MN, vertices[3 * tri + i])
+    triangle, nhat = _rigid_triangle(vertices, tri, X_MN)
     a, b, c = triangle.p[0], triangle.p[1], triangle.p[2]
-    a_N = vertices[3 * tri]
-    normal_N = wp.cross(
-        vertices[3 * tri + 1] - a_N, vertices[3 * tri + 2] - a_N
-    )
-    nhat = wp.normalize(wp.transform_vector(X_MN, normal_N))
     lo = wp.min(a, wp.min(b, c))
     hi = wp.max(a, wp.max(b, c))
     node = int(-1)
@@ -270,6 +285,7 @@ def _contacts(
                     dissipation[pair],
                     tet,
                     -1,
+                    tri,
                 )
 
 
