@@ -52,13 +52,12 @@ Imports are absolute, rooted at `drake_warp`, and flow in one direction:
   regularization.
 - `solve/`: objective assembly, Newton direction, line search, convergence.
 - `state/`: position integration and body reactions.
-- `hydroelastic/`: Drake's volumetric hydroelastic contact for primitives:
+- `hydroelastic/`: Drake's volumetric hydroelastic contact for finite meshes and half-spaces:
   host mesh and pressure-field generators (`meshes.py`), compliant geometry
   packing and BVHs (`geometry.py`), the contact-surface kernels
-  (`kernels.py`), and `HydroelasticPipeline` (`pipeline.py`), which writes
-  a `newton.Contacts` buffer that `constraints/contact/` consumes. Its only
-  `constraints/` dependency is filter-pair parsing in
-  `constraints/contact/patches`.
+  (`kernels.py`, `rigid.py`), and `HydroelasticPipeline` (`pipeline.py`), which writes
+  a `newton.Contacts` buffer that `constraints/contact/` consumes. It
+  depends on `constraints/contact/patches` only for filter-pair parsing.
   On a tape, `adjoint.py` differentiates the emitted polygons at fixed
   topology with respect to body poses and shape transforms.
 - `solver.py` coordinates the stages; `params.py` holds `DrakeParams`.
@@ -248,13 +247,16 @@ invariants.
   DOFs; implicit passive joint damping; joint springs (`joint_stiffness`,
   `joint_rest_q`) on PRISMATIC/REVOLUTE/D6 DOFs; fixed tendons
   (`drake:fixed_tendon_*`); ball, weld, hinge, universal, and distance loop
-  closures; and hydroelastic contact between compliant BOX, SPHERE, and
-  CAPSULE shapes and against PLANE rigid half-spaces (`hydroelastic/`).
-- `HydroelasticPipeline` rejects a compliant shape of any other type and a
-  PLANE with a modulus (Drake has no compliant half-space against compliant
-  meshes). A PLANE is an infinite half-space whatever its display extents.
-  The pipeline honors Newton's `COLLIDE_SHAPES`, groups, and filter pairs.
-  Pair dissipation is mixed once, at construction. A scene that also runs `newton.CollisionPipeline` builds it with
+  closures; and the hydroelastic geometry pairs in the README.
+- Compliant finite geometries include BOX, SPHERE, CAPSULE, CYLINDER,
+  ELLIPSOID, MESH and CONVEX_MESH. A compliant MESH retains its nonconvex
+  volume when supplied with tetrahedra. A compliant PLANE requires a slab
+  thickness and supports finite rigid surfaces. A compliant volume against
+  a compliant half-space uses point fallback when enabled. The pipeline
+  routes eligible pairs from Newton's explicit shape-pair list. Pair
+  dissipation is mixed at construction. A PLANE extends to infinity
+  regardless of its display extents.
+  A scene that also runs `newton.CollisionPipeline` builds it with
   `broad_phase="explicit"` on `remaining_shape_pairs()` and appends the
   hydroelastic contacts with `collide(..., append=True)`, so no pair gets
   both point and hydroelastic contacts.
@@ -278,9 +280,11 @@ declare them:
 | `drake:contact_dissipation` | shape | -1 (use `DrakeParams`) | Hunt–Crossley dissipation [s/m] |
 | `drake:friction_dynamic` | shape | -1 (use `DrakeParams`) | Dynamic friction coefficient [-] |
 | `drake:hydroelastic_modulus` | shape | -1 (not hydroelastic) | Hydroelastic modulus E [Pa] |
-| `drake:hydroelastic_resolution_hint` | shape | -1 (the radius) | Mesh edge length for spheres and capsules [m] |
+| `drake:hydroelastic_resolution_hint` | shape | -1 (the radius) | Mesh edge length for curved primitives [m] |
+| `drake:hydroelastic_rigid` | shape | false | Use a finite rigid surface in surface-only mode |
+| `drake:hydroelastic_slab_thickness` | shape | -1 | Required depth at modulus E for a compliant half-space [m] |
 | `drake:hydroelastic_margin` | shape | 0 | Hydroelastic margin δ [m] |
-| `drake:hydroelastic_tessellation_strategy` | shape | 0 | Sphere interior: 0 single vertex, 1 dense |
+| `drake:hydroelastic_tessellation_strategy` | shape | 0 | Sphere or ellipsoid interior: 0 single vertex, 1 dense |
 | `drake:fixed_tendon_damping` | `drake:fixed_tendon` | 0 | Passive damping on tendon velocity |
 | `drake:fixed_tendon_target_ke` | `drake:fixed_tendon` | 0 | Drive stiffness |
 | `drake:fixed_tendon_target_kd` | `drake:fixed_tendon` | 0 | Drive damping |

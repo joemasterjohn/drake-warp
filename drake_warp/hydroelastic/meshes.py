@@ -1,12 +1,9 @@
-"""Drake's tetrahedral meshes and linear pressure fields for primitives.
+"""Tetrahedral meshes and pressure fields for finite compliant geometry.
 
-Host-side float64 transcriptions of Drake's mesh generators and pressure
-fields (`geometry/proximity/make_{box,sphere,capsule}_{mesh,field}`), so
-that a DrakeWarp compliant geometry is vertex-for-vertex the mesh Drake
-would build for the same shape. Every function takes the *inflated* shape,
-as Drake does: the caller grows the primitive by the margin δ and the
-pressure field puts its zero level set back on the original surface
-(see `geometry.py`).
+Host construction uses float64. Primitive generators follow Drake's
+`geometry/proximity/make_{box,sphere,capsule}_{mesh,field}` conventions.
+For general mesh assets, `make_compliant_mesh` samples distances to the
+boundary triangles before constructing the per-tetrahedron pressure field.
 
 Tetrahedra follow Drake's `VolumeElement` convention: the first three
 vertices wind with their right-handed normal pointing into the element and
@@ -175,8 +172,8 @@ class LinearField:
     `VolumeMeshFieldLinear` with gradients).
 
     Attributes:
-        values: Field value at each vertex, shape [V].
-        gradients: ∇p on each element in M, shape [T, 3].
+        values: Pressure [Pa] at each vertex, shape [V].
+        gradients: ∇p [Pa/m] on each element, expressed in M, shape [T, 3].
         values_at_Mo: Each element's linear function evaluated at Mo, shape
             [T], so that p(x) = gradients[e]·x + values_at_Mo[e] on element e.
     """

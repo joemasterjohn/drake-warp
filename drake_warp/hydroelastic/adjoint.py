@@ -1,21 +1,25 @@
 """Analytic shape derivatives for Drake's hydroelastic polygons.
 
-Work in M. Let u(x) = u_C + ω × (x − C) be an infinitesimal rigid motion
-of N relative to M. Differentiating p_M(x) = p_N(x) gives the normal
-speed of the contact plane n̂_BA·δx = a·u(x), with n̂_BA = n̂_BA_M and
-a = −∇p_N / ‖∇p_M − ∇p_N‖. For a rigid half-space a = n̂_BA.
+Hold the active element pair and the supporting face of every polygon
+edge fixed. All vectors below are expressed in M. For a position x [m],
+u(x) = u_C + ω × (x − C) is the displacement [m] induced by an
+infinitesimal rigid motion of N relative to M, with translation u_C at C
+and rotation vector ω [rad]. Differentiating p_M(x) = p_N(x) gives the normal
+displacement of the contact plane n̂_BA·δx = a·u(x), with n̂_BA = n̂_BA_M and
+a = −∇p_N / ‖∇p_M − ∇p_N‖. For a rigid plane or triangle of N, a = n̂_BA.
 
 Instead of differentiating every intermediate vertex of the clipping
 algorithm, integrate the boundary motion of the final polygon. For outward
-in-plane edge speed s and arc length σ, the surface transport theorem gives
+in-plane edge displacement s [m] and arc length σ [m], the surface
+transport theorem gives
 
     δA_e = ∮ s dσ
     δC   = n̂_BA (a·u_C) + ∮ (x − C) s dσ / A_e.
 
 This uses only the final polygon and its supporting faces. Each integrand
-is at most quadratic along an edge. Bars are loss gradients. We accumulate
-the coefficients of u_C and ω as a wrench about C and shift to body
-origins.
+is at most quadratic along an edge. A bar denotes the derivative of the scalar
+loss with respect to its argument. The coefficients of u_C and ω form a
+wrench about C, which is shifted to the body origins.
 """
 
 import warp as wp
@@ -143,7 +147,10 @@ def contact_adjoint(
 ):
     """One thread per emitted face adds its VJP to body and shape poses.
 
-    Replay the recorded tetrahedron pair without collision detection.
+    Replay the recorded element pair. In the second replay index, a
+    nonnegative value identifies a tetrahedron of N, −1 a rigid half-space,
+    and −2 − j the packed rigid triangle j. The first index identifies
+    M’s tetrahedron, or is −1 for a compliant half-space.
     In frame M the two witnesses are C ∓ e n̂_BA with e = p₀/(2g) = −φ/2.
     Only the second witness changes its reference frame under relative
     motion.
