@@ -1,8 +1,8 @@
-"""Drop compliant spheres, boxes, and capsules onto a compliant slab.
+"""Drop primitives and authored hydroelastic meshes onto a compliant slab.
 
-Every shape is a Drake hydroelastic primitive (`drake:hydroelastic_modulus`)
-and contacts come from `HydroelasticPipeline`, not Newton's collision
-pipeline. The slab rests on the ground plane, a rigid half-space. The viewer
+The sphere, box, capsule, cylinder, ellipsoid, bear and torus are
+compliant. The cone is a rigid surface contacting the compliant slab.
+The ground plane is a rigid half-space. The viewer
 shows the contact surfaces as translucent red polygon meshes on top of the
 shapes; `--hide-surface` turns that off.
 
@@ -10,6 +10,8 @@ Run headlessly with:
     uv run --extra examples python examples/hydroelastic_primitives.py \\
         --viewer null --num-frames 300 --test
 """
+
+from pathlib import Path
 
 import newton
 import newton.examples
@@ -22,6 +24,7 @@ from drake_warp import (
     HydroelasticPipeline,
     SolverDrake,
 )
+from drake_warp.hydroelastic import HydroelasticMesh
 
 MODULUS = 1.0e6  # hydroelastic modulus E of every shape [Pa]
 SLAB_MODULUS = 5.0e6  # the slab is stiffer [Pa]
@@ -34,12 +37,28 @@ SPHERE_RADIUS = 0.04  # [m]
 BOX_HALF = 0.04  # [m]
 CAPSULE_RADIUS = 0.03  # [m]
 CAPSULE_HALF_HEIGHT = 0.04  # [m]
-COLUMNS = ((-0.2, -0.2), (0.2, -0.2), (-0.2, 0.2), (0.2, 0.2))
-OBJECTS_PER_COLUMN = 3
-FIRST_HEIGHT = 0.3  # center height of each column's lowest object [m]
-SPACING = 0.18  # vertical pitch within a column [m]
+FIRST_HEIGHT = 0.3  # initial body origin height [m]
 SURFACE_COLOR = (0.9, 0.15, 0.1)
-SEED = 1
+
+
+def _volume_mesh(name):
+    """Read Drake's tetrahedra and place them upright at exhibit scale."""
+    path = Path(__file__).parent / "assets" / "drake_volumes" / f"{name}.vtk"
+    header, cells = path.read_text().split("CELLS ", 1)
+    coords = header.split("POINTS ", 1)[1].split("\n", 1)[1]
+    vertices = np.fromstring(coords, sep=" ").reshape(-1, 3)
+    data = cells.split("CELL_TYPES", 1)[0].split("\n", 1)[1]
+    elements = np.fromstring(data, sep=" ", dtype=np.int32).reshape(-1, 5)
+    if not np.all(elements[:, 0] == 4):
+        raise ValueError(f"{name} must contain linear tetrahedra")
+    vertices -= (vertices.min(0) + vertices.max(0)) / 2
+    vertices *= (0.23 if name == "teddy" else 0.16) / np.ptp(
+        vertices, axis=0
+    ).max()
+    if name == "teddy":
+        vertices = vertices[:, [0, 2, 1]].copy()
+        vertices[:, 1] *= -1
+    return HydroelasticMesh(newton.TetMesh(vertices, elements[:, 1:].ravel()))
 
 
 class Example:
@@ -70,43 +89,81 @@ class Example:
         )
         self.slab_top = 2.0 * SLAB_HALF[2]
 
-        rng = np.random.default_rng(SEED)
-        for c, (x, y) in enumerate(COLUMNS):
-            for i in range(OBJECTS_PER_COLUMN):
-                dx, dy = rng.uniform(-0.01, 0.01, size=2)
-                axis = wp.normalize(wp.vec3(*rng.normal(size=3)))
-                xform = wp.transform(
-                    wp.vec3(x + dx, y + dy, FIRST_HEIGHT + i * SPACING),
-                    wp.quat_from_axis_angle(
-                        axis, float(rng.uniform(0.0, 2.0 * np.pi))
-                    ),
+        # Each shape has its own landing area. The larger meshes face the aisle.
+        placements = (
+            ("teddy", -0.31, -0.04),
+            ("torus", 0.32, -0.04),
+            ("box", -0.14, -0.20),
+            ("ellipsoid", 0.01, -0.20),
+            ("cone", 0.17, -0.20),
+            ("sphere", -0.14, 0.20),
+            ("cylinder", 0.01, 0.20),
+            ("capsule", 0.17, 0.20),
+        )
+        for kind, x, y in placements:
+            body = builder.add_body(
+                xform=wp.transform(wp.vec3(x, y, FIRST_HEIGHT)), label=kind
+            )
+            attrs = self._hydro(MODULUS, RESOLUTION_HINT)
+            if kind in ("teddy", "torus"):
+                mesh = _volume_mesh(kind)
+                builder.add_shape_mesh(
+                    body,
+                    mesh=mesh,
+                    color=(0.76, 0.30, 0.09)
+                    if kind == "teddy"
+                    else (0.6, 0.13, 0.79),
+                    custom_attributes=attrs,
                 )
-                body = builder.add_body(xform=xform, label=f"object_{c}_{i}")
-                kind = (c + i) % 3
-                if kind == 0:
-                    builder.add_shape_sphere(
-                        body,
-                        radius=SPHERE_RADIUS,
-                        color=wp.vec3(0.25, 0.45, 0.85),
-                        custom_attributes=self._hydro(MODULUS, RESOLUTION_HINT),
-                    )
-                elif kind == 1:
-                    builder.add_shape_box(
-                        body,
-                        hx=BOX_HALF,
-                        hy=BOX_HALF,
-                        hz=BOX_HALF,
-                        color=wp.vec3(0.85, 0.55, 0.2),
-                        custom_attributes=self._hydro(MODULUS),
-                    )
-                else:
-                    builder.add_shape_capsule(
-                        body,
-                        radius=CAPSULE_RADIUS,
-                        half_height=CAPSULE_HALF_HEIGHT,
-                        color=wp.vec3(0.3, 0.7, 0.35),
-                        custom_attributes=self._hydro(MODULUS, RESOLUTION_HINT),
-                    )
+            elif kind == "cone":
+                builder.add_shape_cone(
+                    body,
+                    radius=0.052,
+                    half_height=0.065,
+                    color=(0.92, 0.13, 0.22),
+                    custom_attributes={"drake:hydroelastic_rigid": True},
+                )
+            elif kind == "box":
+                builder.add_shape_box(
+                    body,
+                    hx=BOX_HALF,
+                    hy=BOX_HALF,
+                    hz=BOX_HALF,
+                    color=(0.85, 0.55, 0.2),
+                    custom_attributes=attrs,
+                )
+            elif kind == "ellipsoid":
+                builder.add_shape_ellipsoid(
+                    body,
+                    rx=0.074,
+                    ry=0.043,
+                    rz=0.036,
+                    color=(0.05, 0.72, 0.7),
+                    custom_attributes=attrs,
+                )
+            elif kind == "cylinder":
+                builder.add_shape_cylinder(
+                    body,
+                    radius=0.043,
+                    half_height=0.06,
+                    color=(0.9, 0.68, 0.05),
+                    custom_attributes=attrs,
+                )
+            elif kind == "sphere":
+                builder.add_shape_sphere(
+                    body,
+                    radius=SPHERE_RADIUS,
+                    color=(0.25, 0.45, 0.85),
+                    custom_attributes=attrs,
+                )
+            else:
+                builder.add_shape_capsule(
+                    body,
+                    radius=CAPSULE_RADIUS,
+                    half_height=CAPSULE_HALF_HEIGHT,
+                    color=(0.3, 0.7, 0.35),
+                    custom_attributes=attrs,
+                )
         self.model = builder.finalize()
 
         self.hydro = HydroelasticPipeline(
@@ -114,6 +171,7 @@ class Example:
             HydroelasticConfig(
                 default_dissipation=DISSIPATION,
                 output_contact_surface=self.show_surface,
+                max_contacts_per_world=2048,
             ),
         )
         self.contacts = self.hydro.contacts()

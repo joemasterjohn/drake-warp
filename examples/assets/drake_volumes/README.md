@@ -1,0 +1,1 @@
+The teddy bear and torus are Drake's original linear tetrahedral meshes, from [Drake's deformable models](https://github.com/RobotLocomotion/drake/tree/master/examples/multibody/deformable/models). The example centers and scales their vertices in memory and retains the original tetrahedral connectivity. See LICENSE.txt.
