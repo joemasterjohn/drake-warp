@@ -177,10 +177,17 @@ def _contacts(
     shape_transform: wp.array[wp.transform],
     ranges: wp.array[wp.vec2i],
     vertices: wp.array[wp.vec3],
+    subtrees: int,
 ):
-    """One thread per pair and triangle emits a row per element."""
-    pair, face = wp.tid()
+    """Intersect one triangle with a disjoint subtree of the volume BVH.
+
+    Each bit of the subtree index selects a child. A shallow leaf belongs
+    to the thread whose remaining bits are zero. Every leaf has one owner.
+    """
+    pair, face, subtree = wp.tid()
     m, n = pairs[pair][0], pairs[pair][1]
+    if slope[pair] != 0.0 and subtree != 0:
+        return
     tri = ranges[n][0] + face
     if face >= ranges[n][1]:
         return
@@ -206,7 +213,18 @@ def _contacts(
     if slope[pair] == 0.0:
         g = geom.shape_geometry[m]
         node = geom.geom_bvh_start[g]
-        end = node + geom.geom_bvh_count[g]
+        owners = subtrees
+        while owners > 1 and geom.bvh_tet[node] < 0:
+            if not _aabb_overlap(lo, hi, geom.bvh_lo[node], geom.bvh_hi[node]):
+                return
+            node += 1
+            if subtree & 1:
+                node = geom.bvh_skip[node]
+            subtree = subtree >> 1
+            owners = owners >> 1
+        if subtree != 0:
+            return
+        end = geom.bvh_skip[node]
     while node < end:
         tet = int(-1)
         grad = wp.vec3(0.0, 0.0, -slope[pair])
@@ -307,9 +325,18 @@ class RigidSurfaces:
         Margin offsets the clipping plane while pressure remains −slope·z.
         """
         if len(pairs) and self._max_faces:
+            subtrees = 1
+            if self.model.device.is_cuda:
+                # Spend spare lanes on independent BVH branches when the
+                # pair and face dimensions supply too little parallel work.
+                faces = len(pairs) * self._max_faces
+                width = max(
+                    32, min(1024, 2048 * self.model.device.sm_count // faces)
+                )
+                subtrees = 1 << (width.bit_length() - 1)
             wp.launch(
                 _contacts,
-                (len(pairs), self._max_faces),
+                (len(pairs), self._max_faces, subtrees),
                 inputs=[
                     geom,
                     out,
@@ -322,6 +349,7 @@ class RigidSurfaces:
                     self.model.shape_transform,
                     self._ranges,
                     self._vertices,
+                    subtrees,
                 ],
                 device=self.model.device,
             )

@@ -821,13 +821,23 @@ def _cell_range_mask(
     i1 = wp.clamp(int(wp.floor((hi[0] - grid_lo[0]) / cell[0])), 0, last)
     j1 = wp.clamp(int(wp.floor((hi[1] - grid_lo[1]) / cell[1])), 0, last)
     k1 = wp.clamp(int(wp.floor((hi[2] - grid_lo[2]) / cell[2])), 0, last)
-    mask = wp.uint64(0)
-    for i in range(i0, i1 + 1):
-        for j in range(j0, j1 + 1):
-            for k in range(k0, k1 + 1):
-                bit = GRID_CELLS * GRID_CELLS * i + GRID_CELLS * j + k
-                mask = mask | (wp.uint64(1) << wp.uint64(bit))
-    return mask
+    # One bit per cell in a 4×4×4 grid. Replicate a contiguous run along
+    # z over four rows and four slabs, then intersect the three axis masks.
+    z = ((wp.uint64(1) << wp.uint64(k1 - k0 + 1)) - wp.uint64(1)) << wp.uint64(
+        k0
+    )
+    y = (
+        (wp.uint64(1) << wp.uint64(4 * (j1 - j0 + 1))) - wp.uint64(1)
+    ) << wp.uint64(4 * j0)
+    # Shifting a uint64 by 64 is undefined; right-shift all ones instead.
+    x = (
+        wp.uint64(0xFFFFFFFFFFFFFFFF) >> wp.uint64(16 * (3 - i1 + i0))
+    ) << wp.uint64(16 * i0)
+    return (
+        x
+        & (y * wp.uint64(0x0001000100010001))
+        & (z * wp.uint64(0x1111111111111111))
+    )
 
 
 @wp.func
@@ -1033,6 +1043,9 @@ def hydroelastic_find_candidates(
     q3 = wp.transform_point(X_OT, _tet_vertex(geom, tet_T, 3))
     lo = wp.min(wp.min(q0, q1), wp.min(q2, q3))
     hi = wp.max(wp.max(q0, q1), wp.max(q2, q3))
+    root = geom.geom_bvh_start[gO]
+    if not _aabb_overlap(lo, hi, geom.bvh_lo[root], geom.bvh_hi[root]):
+        return
     # tet_T's face planes in O's frame, once per thread.
     planes_T_O = wp.mat44()
     for face in range(4):

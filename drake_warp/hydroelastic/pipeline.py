@@ -12,6 +12,7 @@ to the host, so `collide` can be captured in a graph.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 import warp as wp
@@ -200,6 +201,18 @@ class HydroelasticPipeline:
         self.model = model
         self.config = config
         self.device = model.device
+
+        # Reuse packed Warp arguments for alternating state and output buffers.
+        # Bound the cache so replacing states cannot retain an entire rollout.
+        device = self.device
+
+        @lru_cache(maxsize=16)
+        def prepare(kernel, dim, inputs):
+            return wp.launch(
+                kernel, dim, inputs=inputs, device=device, record_cmd=True
+            )
+
+        self._prepare_launch = prepare
 
         self.properties = read_shape_properties(model)
         geometries, shape_geometry, shape_half_space = (
@@ -630,6 +643,9 @@ class HydroelasticPipeline:
         self._outputs[id(contacts)] = (contacts, out)
         return out
 
+    def _launch(self, kernel, dim, inputs):
+        self._prepare_launch(kernel, dim, tuple(inputs)).launch()
+
     # -- Per-step ------------------------------------------------------------
 
     def collide(
@@ -662,7 +678,7 @@ class HydroelasticPipeline:
             self.point_pipeline.collide(state, contacts)
             append = True
         if append:
-            wp.launch(
+            self._launch(
                 _reset_point_contact_materials,
                 dim=out.capacity,
                 inputs=[
@@ -671,7 +687,6 @@ class HydroelasticPipeline:
                     out.rigid_contact_dissipation,
                     self.surface_vertex_count,
                 ],
-                device=self.device,
             )
         else:
             contacts.clear()
@@ -688,7 +703,7 @@ class HydroelasticPipeline:
             self.plane_margins,
         )
         if self.volume_pair_count > 0:
-            wp.launch(
+            self._launch(
                 hydroelastic_cull_pairs,
                 dim=self.volume_pair_count,
                 inputs=[
@@ -698,10 +713,9 @@ class HydroelasticPipeline:
                     model.shape_transform,
                     state.body_q,
                 ],
-                device=self.device,
             )
             if self.has_half_space_pairs:
-                wp.launch(
+                self._launch(
                     hydroelastic_half_space_contacts,
                     dim=(self.active_capacity, self.max_tets),
                     inputs=[
@@ -711,10 +725,9 @@ class HydroelasticPipeline:
                         state.body_q,
                         out,
                     ],
-                    device=self.device,
                 )
             if self.has_compliant_pairs:
-                wp.launch(
+                self._launch(
                     hydroelastic_find_candidates,
                     dim=(self.active_capacity, self.max_tets),
                     inputs=[
@@ -723,9 +736,8 @@ class HydroelasticPipeline:
                         int(self.max_tets),
                         self.candidates,
                     ],
-                    device=self.device,
                 )
-                wp.launch(
+                self._launch(
                     hydroelastic_candidate_polygons,
                     dim=self._polygon_threads,
                     inputs=[
@@ -736,9 +748,8 @@ class HydroelasticPipeline:
                         out,
                         int(self._polygon_threads),
                     ],
-                    device=self.device,
                 )
-        wp.launch(
+        self._launch(
             _warn_overflow,
             dim=1,
             inputs=[
@@ -749,7 +760,6 @@ class HydroelasticPipeline:
                 contacts.rigid_contact_count,
                 int(out.capacity),
             ],
-            device=self.device,
         )
         self.last_contacts = contacts
 
