@@ -157,7 +157,7 @@ def _warn_overflow(
 
 
 class HydroelasticPipeline:
-    """Computes Drake hydroelastic contact between a model's primitives.
+    """Compute hydroelastic contact for eligible geometry pairs.
 
     A positive `drake:hydroelastic_modulus` selects a compliant field.
     Volume pairs intersect at equal pressure. A rigid surface clips against
@@ -767,9 +767,10 @@ class HydroelasticPipeline:
         """Triangulate the last step's contact polygons for display.
 
         Returns:
-            `(points, indices)`: 8 world-frame points and 6 fan triangles per
-            contact slot, degenerate where unused. The arrays are owned by the
-            pipeline and rewritten by each call.
+            `(points, indices)` owned by the pipeline and rewritten on each
+            call. For capacity S, points contains 8S world-frame positions
+            [m] and indices contains 18S flat vertex indices (six fan
+            triangles per slot). Unused triangles are degenerate.
 
         Raises:
             RuntimeError: The pipeline was built without

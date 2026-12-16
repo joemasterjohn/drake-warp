@@ -1,7 +1,7 @@
 """Compliant geometries of a Newton model and their device packing.
 
 `CompliantGeometry` is Drake's `CompliantMesh` for one shape: the inflated
-primitive's tetrahedral mesh, its linear pressure field, and a bounding
+finite shape’s tetrahedral mesh, its linear pressure field, and a bounding
 volume hierarchy over the tetrahedra. `build_compliant_geometries` reads a
 model's shapes and their `drake:hydroelastic_*` attributes and
 `pack_geometries` lays every geometry out in the flat arrays of
@@ -14,6 +14,7 @@ Shape readers (Newton's conventions):
     CAPSULE  `shape_scale` = (r, half_height, 0), axis along z
     CYLINDER (r, half_height, 0), axis along z
     ELLIPSOID three semiaxes [m]
+    MESH     per-axis scale applied to source vertices
     PLANE    boundary z = 0, outward normal +z, infinite in x and y
 
 Following Drake, a margin δ inflates the primitive by δ and the pressure
@@ -266,7 +267,7 @@ class CompliantGeometry:
 
     Attributes:
         shape: Newton shape index.
-        mesh: The inflated primitive's tetrahedral mesh.
+        mesh: Tetrahedra in the shape frame, including any margin.
         field: Its linear pressure field.
         bvh: A `Bvh` over the mesh's elements.
         modulus: E [Pa].
@@ -292,7 +293,7 @@ def make_compliant_geometry(
     properties: HydroelasticShapeProperties,
     source=None,
 ) -> CompliantGeometry:
-    """Build the Drake compliant representation of one primitive shape.
+    """Build the Drake compliant representation of one finite shape.
 
     Args:
         shape: Newton shape index, recorded on the result.
@@ -300,6 +301,8 @@ def make_compliant_geometry(
         scale: Newton's `shape_scale` entry.
         properties: The shape's hydroelastic attributes; `modulus` must be
             positive.
+        source: Newton mesh for a mesh shape. A `HydroelasticMesh` supplies
+            tetrahedra for MESH. CONVEX_MESH uses the hull of the vertices.
 
     Returns:
         The `CompliantGeometry`.

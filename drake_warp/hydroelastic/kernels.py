@@ -17,8 +17,8 @@ to the active list, with their poses X_WM and X_WN.
 
 `hydroelastic_find_candidates` runs one thread per (active compliant pair,
 tetrahedron of the larger mesh). It transforms its tetrahedron into the
-other mesh's frame, walks that mesh's bounding-volume hierarchy, and appends
-every overlapping tetrahedron pair to a candidate list.
+other mesh's frame and searches its cell grid or bounding-volume hierarchy.
+Pairs surviving the bounds and face-plane tests enter a compact candidate list.
 `hydroelastic_half_space_contacts` runs one thread per (active half-space
 pair, tetrahedron of M), slices the tetrahedron with the boundary plane and
 emits the polygon directly.
@@ -29,8 +29,9 @@ spread evenly however the two meshes differ in size. Each emitted polygon
 becomes one Newton contact (see `_emit_contact`); when the surface buffer is
 enabled, the polygon's vertices and pressures are written for visualization.
 
-Float32 adaptations of Drake's double-precision constants are confined to
-`DUPLICATE_TOLERANCE_RELATIVE`; see its comment.
+Rigid triangles use the separate traversal in `rigid.py`. Each triangle
+is clipped to candidate tetrahedra of M or to the compliant half-space.
+`DUPLICATE_TOLERANCE_RELATIVE` scales vertex merging for float32 below.
 """
 
 import math
@@ -145,7 +146,7 @@ COS_ALPHA = wp.constant(wp.float32(math.cos(5.0 * math.pi / 8.0)))
 MIN_FACE_AREA = wp.constant(wp.float32(1.0e-14))
 MIN_GRADIENT = wp.constant(wp.float32(1.0e-14))
 # Drake removes polygon vertices closer than 1e-14 m, which is below float32
-# resolution at any geometry scale. Two computations of the same cut point
+# resolution at typical model scales. Two evaluations of a cut point
 # through different edges differ by a few float32 ulps of the geometry's
 # size, so the device uses 1e-5 of the bounding radius of M instead.
 DUPLICATE_TOLERANCE_RELATIVE = wp.constant(wp.float32(1.0e-5))
@@ -223,8 +224,8 @@ class HydroelasticPairData:
     plane). `active_pair[0:active_count[0]]` lists the pairs that passed the
     bounding test this step, with everything the narrow phase reads per
     slot: X_WM and X_MN, the shapes and bodies (shape_M, shape_N, body_M,
-    body_N), the geometries (g_M, g_N) and (dissipation, squared duplicate
-    tolerance).
+    body_N), the packed geometry indices and (dissipation [s/m], squared
+    vertex merge tolerance [m²]).
     """
 
     num_pairs: int

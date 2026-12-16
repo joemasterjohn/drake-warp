@@ -145,8 +145,17 @@ in [AGENTS.md](AGENTS.md#deliberate-differences-from-drake-icf).
 
 `HydroelasticPipeline` computes contact surfaces between compliant pressure
 fields, or clips a rigid surface against a compliant pressure field. Each
-polygon contributes a contact at its area centroid with normal force equal
-to its area times centroid pressure. Supported compliant geometries are boxes,
+polygon contributes a contact at its area centroid with input-state elastic
+normal force `fn0 = A_e p₀` [N], where A_e is face area [m²] and p₀ is pressure at the
+centroid [Pa]. With both pressure gradients expressed in the same frame,
+project each along the normal pointing into its own body to obtain g_M
+and g_N [Pa/m]. Their reciprocals add, 1/g = 1/g_M + 1/g_N. A rigid
+partner contributes zero to this sum. Drake's discrete contact pair uses
+stiffness k_s = A_e g [N/m] and signed separation φ₀ = −p₀/g [m].
+The solver then computes the step impulse from this contact pair.
+See [Drake's discrete hydroelastic assembly](https://github.com/RobotLocomotion/drake/blob/91abc4c9fe/multibody/plant/discrete_update_manager.cc#L915-L930).
+
+Supported compliant geometries are boxes,
 spheres, ellipsoids, cylinders, capsules, meshes, convex hulls and half-spaces.
 
 Set `drake:hydroelastic_modulus` [Pa] on a compliant shape. Supply a positive
@@ -154,7 +163,11 @@ Set `drake:hydroelastic_modulus` [Pa] on a compliant shape. Supply a positive
 at depth z is E z / thickness. A triangle asset uses its convex hull for
 compliance. For a nonconvex tetrahedral asset, pass
 `drake_warp.hydroelastic.HydroelasticMesh(volume)` to `add_shape_mesh`,
-where `volume` is a Newton TetMesh with interior vertices.
+where `volume` is a Newton TetMesh with positive-volume tetrahedra and
+interior vertices. At zero margin, boundary vertices have zero pressure
+and interior pressures are proportional to distance from the boundary,
+normalized to peak at the hydroelastic modulus. The rigid representation
+of an ordinary triangle mesh retains its authored faces and winding.
 
 A plane without a modulus is rigid. Set `drake:hydroelastic_rigid=True` to
 use a finite rigid surface in surface-only mode. In

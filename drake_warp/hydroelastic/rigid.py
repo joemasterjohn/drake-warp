@@ -2,6 +2,9 @@
 
 Triangle winding gives the outward normal of rigid shape N. Coordinates for
 clipping and affine pressure evaluation are expressed in compliant frame M.
+For each accepted face, g = n̂_BA_M·∇p_M [Pa/m]. Only the compliant
+partner contributes to 1/g. The shared emitter uses this g for both the
+normal stiffness and the separation of the witness points.
 """
 
 import numpy as np
